@@ -37,6 +37,8 @@ func NewClockManager(initialMs, incrementMs int64, onTimeout func(int)) *ClockMa
 
 // Start kicks off the internal ticker.
 func (cm *ClockManager) Start() {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
 	now := time.Now()
 	cm.lastTick[0] = now
 	cm.lastTick[1] = now
@@ -46,6 +48,8 @@ func (cm *ClockManager) Start() {
 
 // Stop halts all clocks.
 func (cm *ClockManager) Stop() {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
 	close(cm.stopCh)
 	if cm.ticker != nil {
 		cm.ticker.Stop()

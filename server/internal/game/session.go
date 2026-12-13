@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 
 	"github.com/connorleung/bughouse-server/internal/engine"
 	"github.com/connorleung/bughouse-server/internal/lobby"
@@ -29,16 +30,21 @@ type Session struct {
 	mu      sync.Mutex
 	endOnce sync.Once
 
-	Ended        bool
+	ended        atomic.Bool
 	Scores       [2]int
 	PlayerScores map[string]int // userID → cumulative wins across rematches
 	rematchVotes map[string]bool
 	rematchMu    sync.Mutex
 
+	// Callbacks must be set before Start and not changed afterwards: they are
+	// read without a lock from move, bot and clock goroutines.
 	OnUpdate  func(s *Session)
 	OnEnd     func(s *Session, winTeam int, reason EndReason)
 	OnRematch func(newSession *Session)
 }
+
+// IsEnded reports whether the game is over.
+func (s *Session) IsEnded() bool { return s.ended.Load() }
 
 // Player links a lobby slot to a live WebSocket sender.
 type Player struct {
@@ -207,7 +213,7 @@ func oppositeTeam(t int) int {
 
 func (s *Session) end(winTeam int, reason EndReason) {
 	s.endOnce.Do(func() {
-		s.Ended = true
+		s.ended.Store(true)
 		s.clocks.Stop()
 		s.Scores[winTeam-1]++
 		for _, p := range s.Players {

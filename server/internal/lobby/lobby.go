@@ -3,6 +3,7 @@ package lobby
 import (
 	"fmt"
 	"math/rand"
+	"sync"
 )
 
 type Status string
@@ -46,7 +47,12 @@ type PlayerSlot struct {
 	Role        BoardRole `json:"role"`
 }
 
+// Lobby is a pre-game room. It is shared between client goroutines: hold its
+// lock (Lock/Unlock) around every read or write of its fields, including JSON
+// encoding. The methods below do not lock; the caller does.
 type Lobby struct {
+	mu sync.Mutex
+
 	ID             string         `json:"id"`
 	Name           string         `json:"name"`
 	HostUserID     string         `json:"hostUserId"`
@@ -55,6 +61,30 @@ type Lobby struct {
 	RandomTeams    bool           `json:"randomTeams"`
 	Status         Status         `json:"status"`
 	ReadyPlayerIDs []string       `json:"readyPlayerIds"`
+}
+
+func (l *Lobby) Lock()   { l.mu.Lock() }
+func (l *Lobby) Unlock() { l.mu.Unlock() }
+
+// Copy returns a deep copy that is safe to read or encode without the lock.
+// The caller must hold l's lock.
+func (l *Lobby) Copy() *Lobby {
+	c := &Lobby{
+		ID:             l.ID,
+		Name:           l.Name,
+		HostUserID:     l.HostUserID,
+		TimeControl:    l.TimeControl,
+		RandomTeams:    l.RandomTeams,
+		Status:         l.Status,
+		ReadyPlayerIDs: append([]string{}, l.ReadyPlayerIDs...),
+	}
+	for i, s := range l.Slots {
+		if s != nil {
+			slot := *s
+			c.Slots[i] = &slot
+		}
+	}
+	return c
 }
 
 func newLobby(name, hostUserID, hostDisplayName string, tc TimeControl, randomTeams bool) *Lobby {
@@ -138,7 +168,9 @@ func (l *Lobby) SetReady(userID string) {
 }
 
 func (l *Lobby) SetUnready(userID string) {
-	out := l.ReadyPlayerIDs[:0]
+	// Build a new slice: filtering in place would mutate a backing array that
+	// an earlier Copy or encoder might still share.
+	out := make([]string, 0, len(l.ReadyPlayerIDs))
 	for _, id := range l.ReadyPlayerIDs {
 		if id != userID {
 			out = append(out, id)

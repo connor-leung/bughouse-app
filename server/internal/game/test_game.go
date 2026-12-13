@@ -11,7 +11,10 @@ import (
 
 // HandleTestGame creates a game with 3 bots for a single human player.
 // The human is assigned Board 1 White. Call via GET /test-game?userId=xxx&displayName=xxx
-func HandleTestGame(gm *Manager) http.HandlerFunc {
+//
+// wire attaches the WebSocket hub's broadcast callbacks; it is called once
+// per session, after the bot hooks are set.
+func HandleTestGame(gm *Manager, wire func(*Session)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		userID := r.URL.Query().Get("userId")
 		displayName := r.URL.Query().Get("displayName")
@@ -41,7 +44,6 @@ func HandleTestGame(gm *Manager) http.HandlerFunc {
 		}
 
 		sess := NewSession(generateTestID(), slots, tc)
-		gm.Add(sess)
 
 		// spawnBots wires up bot goroutines, cleanup, and recursive rematch
 		// support so every rematch also gets fresh bots.
@@ -61,6 +63,8 @@ func HandleTestGame(gm *Manager) http.HandlerFunc {
 			}
 		}
 		spawnBots(sess)
+		wire(sess)
+		gm.Add(sess)
 
 		sess.Start()
 
