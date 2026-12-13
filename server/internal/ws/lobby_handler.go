@@ -20,6 +20,7 @@ type lobbyHub struct {
 	gameManager      *game.Manager
 	cancelCountdowns map[string]context.CancelFunc
 	countdownMu      sync.Mutex
+	countdown        time.Duration // delay between all-ready and game start
 }
 
 func newLobbyHub(m *lobby.Manager, gm *game.Manager) *lobbyHub {
@@ -28,6 +29,7 @@ func newLobbyHub(m *lobby.Manager, gm *game.Manager) *lobbyHub {
 		manager:          m,
 		gameManager:      gm,
 		cancelCountdowns: make(map[string]context.CancelFunc),
+		countdown:        3 * time.Second,
 	}
 }
 
@@ -178,7 +180,7 @@ func (h *lobbyHub) handleMessage(c *Client, env Envelope) {
 
 				go func(lobbyID string, lob *lobby.Lobby) {
 					select {
-					case <-time.After(3 * time.Second):
+					case <-time.After(h.countdown):
 						h.countdownMu.Lock()
 						delete(h.cancelCountdowns, lobbyID)
 						h.countdownMu.Unlock()
