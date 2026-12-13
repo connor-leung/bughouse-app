@@ -138,6 +138,7 @@ func (h *gameHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	log.Printf("[game] session found, registering client %s", c.UserID)
 	h.register(c, gameID)
+	sess.MarkConnected()
 	defer h.unregister(c, gameID)
 
 	// Session callbacks were wired once when the session was created

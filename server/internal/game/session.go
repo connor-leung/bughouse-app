@@ -36,11 +36,14 @@ type Session struct {
 	rematchVotes map[string]bool
 	rematchMu    sync.Mutex
 
+	connected atomic.Bool // set once any client opens a WebSocket to this session
+
 	// Callbacks must be set before Start and not changed afterwards: they are
 	// read without a lock from move, bot and clock goroutines.
 	OnUpdate  func(s *Session)
 	OnEnd     func(s *Session, winTeam int, reason EndReason)
 	OnRematch func(newSession *Session)
+	OnStart   func(s *Session) // called by Start, after the clocks start
 }
 
 // IsEnded reports whether the game is over.
@@ -126,9 +129,18 @@ func (s *Session) NewRematchSession() *Session {
 	return next
 }
 
+// MarkConnected records that a client has connected to this session.
+func (s *Session) MarkConnected() { s.connected.Store(true) }
+
+// WasConnected reports whether any client has ever connected.
+func (s *Session) WasConnected() bool { return s.connected.Load() }
+
 // Start begins the game and clocks.
 func (s *Session) Start() {
 	s.clocks.Start()
+	if s.OnStart != nil {
+		s.OnStart(s)
+	}
 }
 
 // MoveRequest represents a move or drop submitted by a client.

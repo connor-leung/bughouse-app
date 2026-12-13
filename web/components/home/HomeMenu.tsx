@@ -31,6 +31,8 @@ export default function HomeMenu() {
       const res = await fetch(
         `${httpUrl()}/test-game?userId=${encodeURIComponent(userId)}&displayName=${encodeURIComponent(displayName)}${ticket ? `&ticket=${encodeURIComponent(ticket)}` : ''}`
       );
+      if (res.status === 429) throw new Error("You're starting games too fast — wait a minute and try again");
+      if (res.status === 503) throw new Error('Server is busy — try again shortly');
       if (!res.ok) throw new Error('Failed to create test game');
       const { gameId } = await res.json();
       router.push(`/game/${gameId}`);

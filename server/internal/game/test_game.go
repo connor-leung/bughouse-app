@@ -5,17 +5,31 @@ import (
 	"math/rand"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/connorleung/bughouse-server/internal/lobby"
 )
+
+// unconnectedTTL is how long a test game may run before someone connects to
+// it. Games nobody joins within this window are resigned and reaped.
+var unconnectedTTL = 30 * time.Second
 
 // HandleTestGame creates a game with 3 bots for a single human player.
 // The human is assigned Board 1 White. Call via GET /test-game?userId=xxx&displayName=xxx
 //
 // wire attaches the WebSocket hub's broadcast callbacks; it is called once
 // per session, after the bot hooks are set.
-func HandleTestGame(gm *Manager, wire func(*Session)) http.HandlerFunc {
+//
+// Requests are rate-limited per client IP by rl, and the number of concurrent
+// test games (including rematches) is bounded by limit.
+func HandleTestGame(gm *Manager, wire func(*Session), rl *IPRateLimiter, limit *TestGameCap) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !rl.Allow(clientIP(r)) {
+			w.Header().Set("Retry-After", "60")
+			http.Error(w, "too many test games, slow down", http.StatusTooManyRequests)
+			return
+		}
+
 		userID := r.URL.Query().Get("userId")
 		displayName := r.URL.Query().Get("displayName")
 		if userID == "" {
@@ -33,6 +47,13 @@ func HandleTestGame(gm *Manager, wire func(*Session)) http.HandlerFunc {
 			}
 		}
 
+		// Resigning above releases those sessions' slots synchronously, so a
+		// user replacing their own game never trips the cap.
+		if !limit.TryAcquire() {
+			http.Error(w, "server busy, try again shortly", http.StatusServiceUnavailable)
+			return
+		}
+
 		tc := lobby.TimeControl{Minutes: 3, IncrementSeconds: 0}
 
 		// Human is slot 0 (board1White); bots fill slots 1-3
@@ -46,20 +67,26 @@ func HandleTestGame(gm *Manager, wire func(*Session)) http.HandlerFunc {
 		sess := NewSession(generateTestID(), slots, tc)
 
 		// spawnBots wires up bot goroutines, cleanup, and recursive rematch
-		// support so every rematch also gets fresh bots.
+		// support so every rematch also gets fresh bots. Each session in the
+		// chain holds one cap slot, released when it ends.
 		var spawnBots func(s *Session)
 		spawnBots = func(s *Session) {
 			stopCh := make(chan struct{})
 			s.OnEnd = func(sess *Session, winTeam int, reason EndReason) {
 				close(stopCh)
 				gm.Remove(sess.ID)
+				limit.Release()
 			}
 			s.OnRematch = func(newSess *Session) {
+				limit.acquire()
 				spawnBots(newSess)
 			}
-			for i := 1; i <= 3; i++ {
-				idx := i
-				go RunBot(s, idx, stopCh)
+			// Bots start with the session, after the hub has wired its
+			// callbacks, so they never race the wiring.
+			s.OnStart = func(s *Session) {
+				for i := 1; i <= 3; i++ {
+					go RunBot(s, i, stopCh)
+				}
 			}
 		}
 		spawnBots(sess)
@@ -67,6 +94,13 @@ func HandleTestGame(gm *Manager, wire func(*Session)) http.HandlerFunc {
 		gm.Add(sess)
 
 		sess.Start()
+
+		// Reap the game if nobody ever connects to it.
+		time.AfterFunc(unconnectedTTL, func() {
+			if !sess.WasConnected() {
+				sess.Resign(userID)
+			}
+		})
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{"gameId": sess.ID})
