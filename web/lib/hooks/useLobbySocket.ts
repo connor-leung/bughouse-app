@@ -4,6 +4,7 @@ import { useEffect } from 'react';
 import { wsUrl, fetchWsTicket } from '@/lib/serverUrl';
 import { BoardRole, Lobby, TimeControl, WsEnvelope } from '@/lib/types';
 import { useLobbyStore } from '@/store/lobbyStore';
+import { getToken } from '@/lib/identity';
 
 export function useLobbySocket(userId: string, displayName: string) {
   const store = useLobbyStore();
@@ -25,7 +26,7 @@ export function useLobbySocket(userId: string, displayName: string) {
       if (destroyed) return;
       const ticket = await fetchWsTicket();
       if (destroyed) return;
-      const url = `${wsUrl()}/lobby?userId=${encodeURIComponent(userId)}&displayName=${encodeURIComponent(displayName)}${ticket ? `&ticket=${encodeURIComponent(ticket)}` : ''}`;
+      const url = `${wsUrl()}/lobby?token=${encodeURIComponent(getToken())}&displayName=${encodeURIComponent(displayName)}${ticket ? `&ticket=${encodeURIComponent(ticket)}` : ''}`;
       ws = new WebSocket(url);
 
       ws.onopen = () => {

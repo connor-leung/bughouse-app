@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/connorleung/bughouse-server/internal/identity"
 	"github.com/gorilla/websocket"
 )
 
@@ -74,13 +75,21 @@ func (l *msgLimiter) allow(now time.Time) bool {
 	return true
 }
 
+// Upgrade identifies the caller from their private token (see package
+// identity) and upgrades the connection. Client.UserID is the derived public
+// id; the token itself is never stored or sent to other clients.
 func Upgrade(w http.ResponseWriter, r *http.Request) (*Client, error) {
+	userID, err := identity.FromRequest(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return nil, err
+	}
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return nil, err
 	}
 	return &Client{
-		UserID:  r.URL.Query().Get("userId"),
+		UserID:  userID,
 		conn:    conn,
 		send:    make(chan []byte, 64),
 		errType: "error",

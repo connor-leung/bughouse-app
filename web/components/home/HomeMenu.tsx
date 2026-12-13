@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
-import { getUserId, getDisplayName, hasDisplayName } from '@/lib/identity';
+import { getToken, getDisplayName, hasDisplayName } from '@/lib/identity';
 import { httpUrl, fetchWsTicket } from '@/lib/serverUrl';
 
 export default function HomeMenu() {
@@ -25,11 +25,11 @@ export default function HomeMenu() {
     setLoading(true);
     setError('');
     try {
-      const userId = getUserId();
+      const token = getToken();
       const displayName = getDisplayName();
       const ticket = await fetchWsTicket();
       const res = await fetch(
-        `${httpUrl()}/test-game?userId=${encodeURIComponent(userId)}&displayName=${encodeURIComponent(displayName)}${ticket ? `&ticket=${encodeURIComponent(ticket)}` : ''}`
+        `${httpUrl()}/test-game?token=${encodeURIComponent(token)}&displayName=${encodeURIComponent(displayName)}${ticket ? `&ticket=${encodeURIComponent(ticket)}` : ''}`
       );
       if (res.status === 429) throw new Error("You're starting games too fast — wait a minute and try again");
       if (res.status === 503) throw new Error('Server is busy — try again shortly');

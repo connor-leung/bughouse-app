@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef } from 'react';
 import { wsUrl, fetchWsTicket } from '@/lib/serverUrl';
 import { BoardRole, ChatMessage, GameResult, GameState, WsEnvelope } from '@/lib/types';
 import { useGameStore } from '@/store/gameStore';
+import { getToken } from '@/lib/identity';
 
 function send(ws: WebSocket | null, type: string, data?: unknown) {
   if (ws && ws.readyState === WebSocket.OPEN) {
@@ -67,7 +68,7 @@ export function useGameSocket(gameId: string, userId: string) {
     (async () => {
       const ticket = await fetchWsTicket();
       if (!active) return;
-      const url = `${wsUrl()}/game/${gameId}?userId=${encodeURIComponent(userId)}${ticket ? `&ticket=${encodeURIComponent(ticket)}` : ''}`;
+      const url = `${wsUrl()}/game/${gameId}?token=${encodeURIComponent(getToken())}${ticket ? `&ticket=${encodeURIComponent(ticket)}` : ''}`;
       const ws = new WebSocket(url);
       wsRef.current = ws;
 

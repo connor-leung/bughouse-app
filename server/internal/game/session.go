@@ -225,14 +225,17 @@ func oppositeTeam(t int) int {
 
 func (s *Session) end(winTeam int, reason EndReason) {
 	s.endOnce.Do(func() {
+		// Scores are read by Snapshot under s.mu, so update them under it.
+		s.mu.Lock()
 		s.ended.Store(true)
-		s.clocks.Stop()
 		s.Scores[winTeam-1]++
 		for _, p := range s.Players {
 			if p != nil && p.Role.Team() == winTeam {
 				s.PlayerScores[p.UserID]++
 			}
 		}
+		s.mu.Unlock()
+		s.clocks.Stop()
 		if s.OnEnd != nil {
 			s.OnEnd(s, winTeam, reason)
 		}
@@ -291,8 +294,16 @@ func (s *Session) Snapshot() map[string]any {
 			s.clocks.Remaining(3),
 		},
 		"scores":       []int{s.Scores[0], s.Scores[1]},
-		"playerScores": s.PlayerScores,
+		"playerScores": copyScores(s.PlayerScores), // encoded after the lock is released
 	}
+}
+
+func copyScores(m map[string]int) map[string]int {
+	out := make(map[string]int, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }
 
 func boardSnap(b *engine.Board) map[string]any {

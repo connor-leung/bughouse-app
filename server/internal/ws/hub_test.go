@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/connorleung/bughouse-server/internal/game"
+	"github.com/connorleung/bughouse-server/internal/identity"
 	"github.com/connorleung/bughouse-server/internal/lobby"
 	"github.com/gorilla/websocket"
 )
@@ -57,9 +58,13 @@ func newTestServer(t *testing.T, secret string) *testServer {
 	return &testServer{Server: srv, h: h, lm: lm, gm: gm}
 }
 
+// pid is the public id the server derives for a test token.
+func pid(token string) string { return identity.PublicID(token) }
+
 type wsClient struct {
 	t    *testing.T
-	name string
+	name string // the private token it connected with
+	pub  string // its public id
 	conn *websocket.Conn
 	msgs chan Envelope
 }
@@ -68,15 +73,16 @@ func (s *testServer) wsURL(path string, q url.Values) string {
 	return "ws" + strings.TrimPrefix(s.URL, "http") + path + "?" + q.Encode()
 }
 
-// dial connects as userID. The client's display name is its userID upper-cased.
+// dial connects with userID as its private token. Its display name is the
+// token upper-cased and its public id is pid(userID).
 func (s *testServer) dial(t *testing.T, path, userID string) *wsClient {
 	t.Helper()
-	q := url.Values{"userId": {userID}, "displayName": {strings.ToUpper(userID)}}
+	q := url.Values{"token": {userID}, "displayName": {strings.ToUpper(userID)}}
 	conn, _, err := websocket.DefaultDialer.Dial(s.wsURL(path, q), nil)
 	if err != nil {
 		t.Fatalf("dial %s as %s: %v", path, userID, err)
 	}
-	c := &wsClient{t: t, name: userID, conn: conn, msgs: make(chan Envelope, 256)}
+	c := &wsClient{t: t, name: userID, pub: pid(userID), conn: conn, msgs: make(chan Envelope, 256)}
 	go func() {
 		defer close(c.msgs)
 		for {
@@ -222,7 +228,7 @@ func fourInLobby(t *testing.T, s *testServer) ([]*wsClient, lobbyMsg) {
 
 	for i, c := range clients[1:] {
 		c.send("lobby:join", map[string]any{"lobbyId": l.ID, "slotIndex": i + 1})
-		want := c.name
+		want := c.pub
 		l = expectWhere(clients[0], "lobby:updated", func(m lobbyMsg) bool {
 			return m.Slots[i+1] != nil && m.Slots[i+1].UserID == want
 		})
@@ -268,10 +274,10 @@ func TestLobby_CreateBroadcastsList(t *testing.T) {
 	})
 	var created lobbyMsg
 	host.expect("lobby:created", &created)
-	if created.Name != "Friday night" || created.HostUserID != "host" || created.Status != lobby.StatusWaiting {
+	if created.Name != "Friday night" || created.HostUserID != pid("host") || created.Status != lobby.StatusWaiting {
 		t.Errorf("created = %+v", created)
 	}
-	if s0 := created.Slots[0]; s0 == nil || s0.UserID != "host" || s0.DisplayName != "HOST" {
+	if s0 := created.Slots[0]; s0 == nil || s0.UserID != pid("host") || s0.DisplayName != "HOST" {
 		t.Errorf("slot 0 = %+v, want host", s0)
 	}
 
@@ -296,7 +302,7 @@ func TestLobby_JoinBroadcastsUpdate(t *testing.T) {
 	s := newTestServer(t, "")
 	_, l := fourInLobby(t, s)
 	for i, want := range []string{"a", "b", "c", "d"} {
-		if l.Slots[i] == nil || l.Slots[i].UserID != want {
+		if l.Slots[i] == nil || l.Slots[i].UserID != pid(want) {
 			t.Errorf("slot %d = %+v, want %s", i, l.Slots[i], want)
 		}
 	}
@@ -337,7 +343,7 @@ func TestLobby_AllReadyStartsGame(t *testing.T) {
 	if !ok {
 		t.Fatal("game session was not created")
 	}
-	t.Cleanup(func() { sess.Resign("a") })
+	t.Cleanup(func() { sess.Resign(pid("a")) })
 
 	// The lobby leaves the public list once the game is in progress.
 	other := s.dial(t, "/lobby", "late")
@@ -376,7 +382,7 @@ func TestLobby_HostStart(t *testing.T) {
 		c.expect("game:starting", nil)
 	}
 	if sess, ok := s.gm.Get(l.ID); ok {
-		t.Cleanup(func() { sess.Resign("a") })
+		t.Cleanup(func() { sess.Resign(pid("a")) })
 	}
 }
 
@@ -404,7 +410,7 @@ func TestLobby_DoubleStartCreatesOneSession(t *testing.T) {
 		t.Errorf("b got game:starting %d times, want 1", n)
 	}
 	if sess, ok := s.gm.Get(l.ID); ok {
-		sess.Resign("a")
+		sess.Resign(pid("a"))
 	}
 }
 
@@ -448,13 +454,13 @@ func startGame(t *testing.T, s *testServer) (*game.Session, []*wsClient) {
 	roles := []lobby.BoardRole{lobby.Board1White, lobby.Board1Black, lobby.Board2White, lobby.Board2Black}
 	var slots [4]*lobby.PlayerSlot
 	for i := range slots {
-		slots[i] = &lobby.PlayerSlot{UserID: ids[i], DisplayName: strings.ToUpper(ids[i]), Role: roles[i]}
+		slots[i] = &lobby.PlayerSlot{UserID: pid(ids[i]), DisplayName: strings.ToUpper(ids[i]), Role: roles[i]}
 	}
 	sess := game.NewSession(fmt.Sprintf("G%d", time.Now().UnixNano()), slots, lobby.TimeControl{Minutes: 3})
 	s.h.WireSession(sess)
 	s.gm.Add(sess)
 	sess.Start()
-	t.Cleanup(func() { sess.Resign("a") })
+	t.Cleanup(func() { sess.Resign(pid("a")) })
 
 	var clients []*wsClient
 	for _, id := range ids {
@@ -524,7 +530,7 @@ func TestGame_ChatReachesTeamOnly(t *testing.T) {
 			Text       string `json:"text"`
 		}
 		c.expect("game:message", &m)
-		if m.SenderID != "a" || m.SenderName != "A" || m.Text != "trade queens" {
+		if m.SenderID != pid("a") || m.SenderName != "A" || m.Text != "trade queens" {
 			t.Errorf("%s got %+v", c.name, m)
 		}
 	}
@@ -582,7 +588,7 @@ func TestGame_RematchSwapsRoles(t *testing.T) {
 	if !ok {
 		t.Fatal("rematch session not in manager")
 	}
-	t.Cleanup(func() { next.Resign("a") })
+	t.Cleanup(func() { next.Resign(pid("a")) })
 }
 
 func TestGame_EndedBroadcastOnce(t *testing.T) {
@@ -596,18 +602,65 @@ func TestGame_EndedBroadcastOnce(t *testing.T) {
 }
 
 func TestGame_ImpersonationRejected(t *testing.T) {
-	t.Skip("known bug: #7")
 	s := newTestServer(t, "")
-	_, clients := startGame(t, s)
+	sess, clients := startGame(t, s)
 
-	// Anyone can read a's public userId from the lobby list or a snapshot.
-	attacker := s.dial(t, "/game/"+clients[0].name, "a")
-	attacker.send("game:resign", nil)
+	// Anyone can read a's public id from the lobby list or a snapshot, and
+	// may send it as ?token= or the legacy ?userId=. Either way the server
+	// derives a different identity, which is not a player in this game.
+	for _, param := range []string{"token", "userId"} {
+		q := url.Values{param: {clients[0].pub}}
+		conn, _, err := websocket.DefaultDialer.Dial(s.wsURL("/game/"+sess.ID, q), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(Envelope{Type: "game:resign"})
+		conn.WriteMessage(websocket.TextMessage, raw)
+		mv, _ := json.Marshal(map[string]string{"board": "1", "from": "e2", "to": "e4"})
+		raw, _ = json.Marshal(Envelope{Type: "game:move", Data: mv})
+		conn.WriteMessage(websocket.TextMessage, raw)
+		defer conn.Close()
+	}
 	clients[1].expectNone("game:ended", 300*time.Millisecond)
+	clients[1].expectNone("game:update", 0)
+	if sess.IsEnded() {
+		t.Fatal("impersonator resigned for a")
+	}
 
-	// The real player must keep receiving updates.
+	// The real player is still connected and can move.
 	clients[0].send("game:move", map[string]string{"board": "1", "from": "e2", "to": "e4"})
 	clients[0].expect("game:update", nil)
+}
+
+func TestTokenNeverBroadcast(t *testing.T) {
+	s := newTestServer(t, "")
+	const secret = "private-token-1234"
+	host := s.dial(t, "/lobby", secret)
+	watcher := s.dial(t, "/lobby", "watcher")
+	createLobby(host, "x", 3, 0)
+
+	deadline := time.After(500 * time.Millisecond)
+	for {
+		select {
+		case env := <-watcher.msgs:
+			if strings.Contains(string(env.Data), secret) {
+				t.Fatalf("%s leaked the token: %s", env.Type, env.Data)
+			}
+			if strings.Contains(string(env.Data), pid(secret)) {
+				return // saw the host's public id, not their token
+			}
+		case <-deadline:
+			t.Fatal("watcher never saw the new lobby")
+		}
+	}
+}
+
+func TestMissingTokenRejected(t *testing.T) {
+	s := newTestServer(t, "")
+	_, resp, err := websocket.DefaultDialer.Dial(s.wsURL("/lobby", url.Values{}), nil)
+	if err == nil || resp == nil || resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("resp = %v, err = %v; want 400", resp, err)
+	}
 }
 
 // --------------------------------------------------------------------------
@@ -675,7 +728,7 @@ func TestGame_BroadcastAfterDisconnectDoesNotPanic(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		sess.OnUpdate(sess)
 	}
-	sess.Resign("a")
+	sess.Resign(pid("a"))
 }
 
 func TestClient_SendAfterCloseIsNoop(t *testing.T) {
@@ -693,7 +746,7 @@ func TestClient_SendAfterCloseIsNoop(t *testing.T) {
 	}))
 	defer srv.Close()
 	_ = s
-	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"?token=t", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -716,7 +769,7 @@ func TestLobby_ConcurrentReadiesAllCount(t *testing.T) {
 		c.expect("game:starting", nil)
 	}
 	if sess, ok := s.gm.Get(l.ID); ok {
-		t.Cleanup(func() { sess.Resign("a") })
+		t.Cleanup(func() { sess.Resign(pid("a")) })
 	}
 }
 
