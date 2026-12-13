@@ -132,8 +132,7 @@ func (h *gameHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sess, ok := h.manager.Get(gameID)
 	if !ok {
 		log.Printf("[game] session not found: %s", gameID)
-		c.Send("error", map[string]string{"message": "game not found"})
-		c.Close()
+		c.SendAndClose("error", map[string]string{"message": "game not found"})
 		return
 	}
 
