@@ -35,7 +35,9 @@ func HandleTestGame(gm *Manager, wire func(*Session), rl *IPRateLimiter, limit *
 		if userID == "" {
 			userID = "test-user"
 		}
-		if displayName == "" {
+		if name, err := lobby.CleanText(displayName, lobby.MaxDisplayNameLen, "display name"); err == nil {
+			displayName = name
+		} else {
 			displayName = "You"
 		}
 
