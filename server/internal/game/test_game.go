@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/connorleung/bughouse-server/internal/identity"
 	"github.com/connorleung/bughouse-server/internal/lobby"
 )
 
@@ -15,7 +16,7 @@ import (
 var unconnectedTTL = 30 * time.Second
 
 // HandleTestGame creates a game with 3 bots for a single human player.
-// The human is assigned Board 1 White. Call via GET /test-game?userId=xxx&displayName=xxx
+// The human is assigned Board 1 White. Call via GET /test-game?token=xxx&displayName=xxx
 //
 // wire attaches the WebSocket hub's broadcast callbacks; it is called once
 // per session, after the bot hooks are set.
@@ -30,11 +31,12 @@ func HandleTestGame(gm *Manager, wire func(*Session), rl *IPRateLimiter, limit *
 			return
 		}
 
-		userID := r.URL.Query().Get("userId")
-		displayName := r.URL.Query().Get("displayName")
-		if userID == "" {
-			userID = "test-user"
+		userID, err := identity.FromRequest(r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
+		displayName := r.URL.Query().Get("displayName")
 		if name, err := lobby.CleanText(displayName, lobby.MaxDisplayNameLen, "display name"); err == nil {
 			displayName = name
 		} else {

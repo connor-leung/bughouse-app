@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/connorleung/bughouse-server/internal/identity"
 )
 
 // --------------------------------------------------------------------------
@@ -108,7 +110,7 @@ func TestTestGameCap(t *testing.T) {
 // --------------------------------------------------------------------------
 
 func testGameRequest(userID, ip string) *http.Request {
-	r := httptest.NewRequest(http.MethodGet, "/test-game?userId="+userID, nil)
+	r := httptest.NewRequest(http.MethodGet, "/test-game?token="+userID, nil)
 	if ip != "" {
 		r.Header.Set("Fly-Client-IP", ip)
 	}
@@ -195,7 +197,7 @@ func TestHandleTestGame_OneGamePerUser(t *testing.T) {
 			t.Fatalf("request %d: code %d", i+1, rec.Code)
 		}
 	}
-	if got := len(gm.FindByPlayer("same-user")); got != 1 {
+	if got := len(gm.FindByPlayer(identity.PublicID("same-user"))); got != 1 {
 		t.Fatalf("user has %d active sessions, want 1", got)
 	}
 	if limit.Active() != 1 {
@@ -216,16 +218,16 @@ func TestHandleTestGame_ReapsUnconnected(t *testing.T) {
 	// One game nobody joins, one that a client connects to.
 	h(httptest.NewRecorder(), testGameRequest("ghost", "10.0.0.1"))
 	h(httptest.NewRecorder(), testGameRequest("player", "10.0.0.2"))
-	gm.FindByPlayer("player")[0].MarkConnected()
+	gm.FindByPlayer(identity.PublicID("player"))[0].MarkConnected()
 
 	deadline := time.Now().Add(2 * time.Second)
-	for len(gm.FindByPlayer("ghost")) > 0 {
+	for len(gm.FindByPlayer(identity.PublicID("ghost"))) > 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("unconnected session was not reaped")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if len(gm.FindByPlayer("player")) != 1 {
+	if len(gm.FindByPlayer(identity.PublicID("player"))) != 1 {
 		t.Fatal("connected session should not be reaped")
 	}
 	if limit.Active() != 1 {
