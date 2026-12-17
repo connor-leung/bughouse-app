@@ -3,8 +3,10 @@ package ws
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,6 +24,7 @@ type lobbyHub struct {
 	countdownMu      sync.Mutex
 	countdown        time.Duration // delay between all-ready and game start
 	wire             func(*game.Session)
+	maxOpenLobbies   int
 }
 
 func newLobbyHub(m *lobby.Manager, gm *game.Manager) *lobbyHub {
@@ -32,6 +35,7 @@ func newLobbyHub(m *lobby.Manager, gm *game.Manager) *lobbyHub {
 		cancelCountdowns: make(map[string]context.CancelFunc),
 		countdown:        3 * time.Second,
 		wire:             func(*game.Session) {},
+		maxOpenLobbies:   100,
 	}
 }
 
@@ -62,7 +66,9 @@ func (h *lobbyHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		log.Printf("lobby upgrade error: %v", err)
 		return
 	}
-	c.DisplayName = r.URL.Query().Get("displayName")
+	c.errType = "lobby:error"
+	// An invalid name is left empty; create and join then reject with a message.
+	c.DisplayName, _ = lobby.CleanText(r.URL.Query().Get("displayName"), lobby.MaxDisplayNameLen, "display name")
 
 	h.register(c)
 	defer h.unregister(c)
@@ -91,11 +97,31 @@ func (h *lobbyHub) handleMessage(c *Client, env Envelope) {
 			TimeControl lobby.TimeControl `json:"timeControl"`
 			RandomTeams bool              `json:"randomTeams"`
 		}
-		if err := json.Unmarshal(env.Data, &req); err != nil || req.Name == "" {
+		if err := json.Unmarshal(env.Data, &req); err != nil {
 			c.Send("lobby:error", map[string]string{"message": "invalid create request"})
 			return
 		}
-		l := h.manager.Create(req.Name, c.UserID, c.DisplayName, req.TimeControl, req.RandomTeams)
+		if !h.requireDisplayName(c) {
+			return
+		}
+		name, err := lobby.CleanText(req.Name, lobby.MaxLobbyNameLen, "lobby name")
+		if err != nil {
+			c.Send("lobby:error", map[string]string{"message": capitalize(err.Error())})
+			return
+		}
+		if err := lobby.ValidateTimeControl(req.TimeControl); err != nil {
+			c.Send("lobby:error", map[string]string{"message": capitalize(err.Error())})
+			return
+		}
+		if h.manager.HostsOpenLobby(c.UserID) {
+			c.Send("lobby:error", map[string]string{"message": "You already have an open lobby. Leave it before creating another."})
+			return
+		}
+		if h.manager.OpenCount() >= h.maxOpenLobbies {
+			c.Send("lobby:error", map[string]string{"message": "Too many open lobbies right now. Join one or try again later."})
+			return
+		}
+		l := h.manager.Create(name, c.UserID, c.DisplayName, req.TimeControl, req.RandomTeams)
 		l.Lock()
 		c.Send("lobby:created", l)
 		l.Unlock()
@@ -108,6 +134,9 @@ func (h *lobbyHub) handleMessage(c *Client, env Envelope) {
 		}
 		if err := json.Unmarshal(env.Data, &req); err != nil {
 			c.Send("lobby:error", map[string]string{"message": "invalid join request"})
+			return
+		}
+		if !h.requireDisplayName(c) {
 			return
 		}
 		l, ok := h.manager.Get(req.LobbyID)
@@ -294,4 +323,22 @@ func (h *lobbyHub) cancelCountdown(lobbyID string) {
 		cancel()
 		delete(h.cancelCountdowns, lobbyID)
 	}
+}
+
+// requireDisplayName sends an error and returns false if c has no valid name.
+func (h *lobbyHub) requireDisplayName(c *Client) bool {
+	if c.DisplayName != "" {
+		return true
+	}
+	c.Send("lobby:error", map[string]string{
+		"message": fmt.Sprintf("Choose a display name (1–%d characters) first.", lobby.MaxDisplayNameLen),
+	})
+	return false
+}
+
+func capitalize(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
 }

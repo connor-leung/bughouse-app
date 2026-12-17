@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/connorleung/bughouse-server/internal/game"
+	"github.com/connorleung/bughouse-server/internal/lobby"
 )
 
 // gameHub manages WebSocket clients inside a game session.
@@ -173,10 +174,15 @@ func (h *gameHub) handleMessage(c *Client, sess *game.Session, env Envelope) {
 		var req struct {
 			Text string `json:"text"`
 		}
-		if err := json.Unmarshal(env.Data, &req); err != nil || req.Text == "" {
+		if err := json.Unmarshal(env.Data, &req); err != nil {
 			return
 		}
-		h.broadcastTeam(sess, c.UserID, req.Text)
+		text, err := lobby.CleanText(req.Text, lobby.MaxChatLen, "message")
+		if err != nil {
+			c.Send("error", map[string]string{"message": "Message must be 1–200 characters."})
+			return
+		}
+		h.broadcastTeam(sess, c.UserID, text)
 
 	case "game:rematch":
 		log.Printf("[rematch] vote from %s on session %s", c.UserID, sess.ID)

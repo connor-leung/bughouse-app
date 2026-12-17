@@ -36,6 +36,42 @@ type Client struct {
 	once        sync.Once
 	mu          sync.Mutex // guards closed and sends on the send channel
 	closed      bool
+
+	// errType is the message type used for errors on this connection
+	// ("error" for games, "lobby:error" for the lobby).
+	errType string
+	limiter msgLimiter
+}
+
+// Per-connection inbound message limit: a steady 5 messages per second with
+// bursts of 20. Plenty for moves, premoves and chat; stops floods.
+const (
+	msgRatePerSec = 5
+	msgBurst      = 20
+)
+
+// msgLimiter is a token bucket. It is only used from the ReadPump goroutine.
+type msgLimiter struct {
+	tokens   float64
+	last     time.Time
+	lastWarn time.Time
+}
+
+func (l *msgLimiter) allow(now time.Time) bool {
+	if l.last.IsZero() {
+		l.tokens = msgBurst
+	} else {
+		l.tokens += now.Sub(l.last).Seconds() * msgRatePerSec
+		if l.tokens > msgBurst {
+			l.tokens = msgBurst
+		}
+	}
+	l.last = now
+	if l.tokens < 1 {
+		return false
+	}
+	l.tokens--
+	return true
 }
 
 func Upgrade(w http.ResponseWriter, r *http.Request) (*Client, error) {
@@ -44,9 +80,10 @@ func Upgrade(w http.ResponseWriter, r *http.Request) (*Client, error) {
 		return nil, err
 	}
 	return &Client{
-		UserID: r.URL.Query().Get("userId"),
-		conn:   conn,
-		send:   make(chan []byte, 64),
+		UserID:  r.URL.Query().Get("userId"),
+		conn:    conn,
+		send:    make(chan []byte, 64),
+		errType: "error",
 	}, nil
 }
 
@@ -114,6 +151,14 @@ func (c *Client) ReadPump(onMsg func(Envelope)) {
 		_, raw, err := c.conn.ReadMessage()
 		if err != nil {
 			break
+		}
+		if now := time.Now(); !c.limiter.allow(now) {
+			// Drop the message; warn at most once a second.
+			if now.Sub(c.limiter.lastWarn) >= time.Second {
+				c.limiter.lastWarn = now
+				c.Send(c.errType, map[string]string{"message": "You're sending messages too fast. Slow down."})
+			}
+			continue
 		}
 		var env Envelope
 		if err := json.Unmarshal(raw, &env); err != nil {

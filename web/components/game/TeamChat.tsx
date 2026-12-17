@@ -77,6 +77,7 @@ export default function TeamChat({ messages, myUserId, onSend, onClose, isMobile
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => e.key === 'Enter' && handleSend()}
+          maxLength={200}
           placeholder="Message..."
           className="flex-1 bg-gray-800 border border-gray-700 rounded-lg px-3 py-1.5 text-sm text-gray-100 placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
         />

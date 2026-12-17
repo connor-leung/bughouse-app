@@ -719,3 +719,169 @@ func TestLobby_ConcurrentReadiesAllCount(t *testing.T) {
 		t.Cleanup(func() { sess.Resign("a") })
 	}
 }
+
+// --------------------------------------------------------------------------
+// Input validation (#11)
+// --------------------------------------------------------------------------
+
+func createLobby(c *wsClient, name string, minutes, inc int) {
+	c.send("lobby:create", map[string]any{
+		"name":        name,
+		"timeControl": map[string]int{"minutes": minutes, "incrementSeconds": inc},
+	})
+}
+
+func expectLobbyError(t *testing.T, c *wsClient, contains string) {
+	t.Helper()
+	var e struct{ Message string }
+	c.expect("lobby:error", &e)
+	if !strings.Contains(e.Message, contains) {
+		t.Errorf("lobby:error = %q, want it to contain %q", e.Message, contains)
+	}
+}
+
+func TestLobby_CreateValidation(t *testing.T) {
+	cases := []struct {
+		name     string
+		lobby    string
+		min, inc int
+		errText  string
+	}{
+		{"zero minutes", "x", 0, 0, "1–30 minutes"},
+		{"negative minutes", "x", -3, 0, "1–30 minutes"},
+		{"too many minutes", "x", 31, 0, "1–30 minutes"},
+		{"negative increment", "x", 3, -1, "0–30 seconds"},
+		{"blank name", "   ", 3, 0, "Lobby name must be 1–40"},
+		{"long name", strings.Repeat("n", 41), 3, 0, "Lobby name must be 1–40"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestServer(t, "")
+			c := s.dial(t, "/lobby", "a")
+			createLobby(c, tc.lobby, tc.min, tc.inc)
+			expectLobbyError(t, c, tc.errText)
+			if n := len(s.lm.List()); n != 0 {
+				t.Errorf("%d lobbies created, want 0", n)
+			}
+		})
+	}
+}
+
+func TestLobby_CreateTrimsName(t *testing.T) {
+	s := newTestServer(t, "")
+	c := s.dial(t, "/lobby", "a")
+	createLobby(c, "  Friday  ", 3, 0)
+	var l lobbyMsg
+	c.expect("lobby:created", &l)
+	if l.Name != "Friday" {
+		t.Errorf("name = %q, want trimmed", l.Name)
+	}
+}
+
+func TestLobby_DisplayNameRequired(t *testing.T) {
+	s := newTestServer(t, "")
+	for _, name := range []string{"", "   ", strings.Repeat("x", 33)} {
+		q := url.Values{"userId": {"a"}, "displayName": {name}}
+		conn, _, err := websocket.DefaultDialer.Dial(s.wsURL("/lobby", q), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := &wsClient{t: t, name: "a", conn: conn, msgs: make(chan Envelope, 16)}
+		go func() {
+			defer close(c.msgs)
+			for {
+				var env Envelope
+				if err := conn.ReadJSON(&env); err != nil {
+					return
+				}
+				c.msgs <- env
+			}
+		}()
+		createLobby(c, "x", 3, 0)
+		expectLobbyError(t, c, "display name")
+		conn.Close()
+	}
+}
+
+func TestLobby_OneOpenLobbyPerHost(t *testing.T) {
+	s := newTestServer(t, "")
+	c := s.dial(t, "/lobby", "a")
+	createLobby(c, "first", 3, 0)
+	var l lobbyMsg
+	c.expect("lobby:created", &l)
+
+	createLobby(c, "second", 3, 0)
+	expectLobbyError(t, c, "already have an open lobby")
+
+	// Leaving frees the host to create again.
+	c.send("lobby:leave", map[string]string{"lobbyId": l.ID})
+	createLobby(c, "third", 3, 0)
+	c.expect("lobby:created", nil)
+}
+
+func TestLobby_GlobalCap(t *testing.T) {
+	s := newTestServer(t, "")
+	s.h.Lobby.maxOpenLobbies = 3
+	for i := 0; i < 3; i++ {
+		c := s.dial(t, "/lobby", fmt.Sprintf("h%d", i))
+		createLobby(c, "x", 3, 0)
+		c.expect("lobby:created", nil)
+	}
+	c := s.dial(t, "/lobby", "late")
+	createLobby(c, "x", 3, 0)
+	expectLobbyError(t, c, "Too many open lobbies")
+}
+
+func TestGame_ChatValidation(t *testing.T) {
+	s := newTestServer(t, "")
+	_, clients := startGame(t, s)
+
+	for _, text := range []string{"   ", strings.Repeat("x", 201)} {
+		clients[0].send("game:message", map[string]string{"text": text})
+		var e struct{ Message string }
+		clients[0].expect("error", &e)
+		if !strings.Contains(e.Message, "1–200") {
+			t.Errorf("error = %q", e.Message)
+		}
+	}
+	clients[3].expectNone("game:message", 200*time.Millisecond)
+
+	clients[0].send("game:message", map[string]string{"text": "  gg  "})
+	var m struct{ Text string }
+	clients[3].expect("game:message", &m)
+	if m.Text != "gg" {
+		t.Errorf("text = %q, want trimmed", m.Text)
+	}
+}
+
+func TestMessageRateLimit(t *testing.T) {
+	s := newTestServer(t, "")
+	c := s.dial(t, "/lobby", "a")
+	c.expect("lobby:list", nil)
+	for i := 0; i < msgBurst+10; i++ {
+		c.send("lobby:list", nil)
+	}
+	got := 0
+	deadline := time.After(time.Second)
+	sawError := false
+loop:
+	for {
+		select {
+		case env := <-c.msgs:
+			switch env.Type {
+			case "lobby:list":
+				got++
+			case "lobby:error":
+				sawError = true
+			}
+		case <-deadline:
+			break loop
+		}
+	}
+	if !sawError {
+		t.Error("expected a rate-limit lobby:error")
+	}
+	if got > msgBurst+5 { // a few tokens may refill during the burst
+		t.Errorf("%d messages handled, want about %d", got, msgBurst)
+	}
+}
