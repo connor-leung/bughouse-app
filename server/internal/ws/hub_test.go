@@ -231,7 +231,7 @@ func fourInLobby(t *testing.T, s *testServer) ([]*wsClient, lobbyMsg) {
 }
 
 // readyAll readies each client in turn, waiting for the server to record it.
-// (Concurrent readies can be lost to the lobby data race, #8.) It returns once
+// It returns once
 // the lobby reports status "starting".
 func readyAll(t *testing.T, clients []*wsClient, lobbyID string) {
 	t.Helper()
@@ -395,7 +395,6 @@ func TestLobby_LeaveLastPlayerDeletesLobby(t *testing.T) {
 }
 
 func TestLobby_DoubleStartCreatesOneSession(t *testing.T) {
-	t.Skip("known bug: #10")
 	s := newTestServer(t, "")
 	clients, l := fourInLobby(t, s)
 
@@ -452,6 +451,7 @@ func startGame(t *testing.T, s *testServer) (*game.Session, []*wsClient) {
 		slots[i] = &lobby.PlayerSlot{UserID: ids[i], DisplayName: strings.ToUpper(ids[i]), Role: roles[i]}
 	}
 	sess := game.NewSession(fmt.Sprintf("G%d", time.Now().UnixNano()), slots, lobby.TimeControl{Minutes: 3})
+	s.h.WireSession(sess)
 	s.gm.Add(sess)
 	sess.Start()
 	t.Cleanup(func() { sess.Resign("a") })
@@ -586,7 +586,6 @@ func TestGame_RematchSwapsRoles(t *testing.T) {
 }
 
 func TestGame_EndedBroadcastOnce(t *testing.T) {
-	t.Skip("known bug: #9")
 	s := newTestServer(t, "")
 	_, clients := startGame(t, s)
 
@@ -703,4 +702,20 @@ func TestClient_SendAfterCloseIsNoop(t *testing.T) {
 	got.Close()
 	got.Send("x", nil) // must not panic
 	got.Close()        // idempotent
+}
+
+// Regression for #8: readies sent at the same moment used to be lost to an
+// unlocked append, so the lobby never reached "starting".
+func TestLobby_ConcurrentReadiesAllCount(t *testing.T) {
+	s := newTestServer(t, "")
+	clients, l := fourInLobby(t, s)
+	for _, c := range clients {
+		c.send("lobby:ready", map[string]string{"lobbyId": l.ID})
+	}
+	for _, c := range clients {
+		c.expect("game:starting", nil)
+	}
+	if sess, ok := s.gm.Get(l.ID); ok {
+		t.Cleanup(func() { sess.Resign("a") })
+	}
 }

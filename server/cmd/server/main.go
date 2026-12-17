@@ -33,7 +33,7 @@ func main() {
 	})
 	mux.HandleFunc("/lobby", requireToken(handler.HandleLobby))
 	mux.HandleFunc("/game/", requireToken(handler.HandleGame))
-	mux.HandleFunc("/test-game", requireToken(game.HandleTestGame(gameManager)))
+	mux.HandleFunc("/test-game", requireToken(game.HandleTestGame(gameManager, handler.WireSession)))
 
 	cors := func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

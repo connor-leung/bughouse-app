@@ -177,7 +177,7 @@ func TestRematchSwapsColoursAndScores(t *testing.T) {
 	if len(next.PlayerScores) != 2 {
 		t.Errorf("PlayerScores = %v", next.PlayerScores)
 	}
-	if next.Ended {
+	if next.IsEnded() {
 		t.Error("rematch session should not be ended")
 	}
 }
@@ -207,7 +207,7 @@ func TestResignByNonPlayerIgnored(t *testing.T) {
 	called := false
 	s.OnEnd = func(*Session, int, EndReason) { called = true }
 	s.Resign("stranger")
-	if called || s.Ended {
+	if called || s.IsEnded() {
 		t.Error("resign by a non-player should not end the game")
 	}
 }

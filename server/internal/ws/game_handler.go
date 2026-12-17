@@ -52,7 +52,7 @@ func (h *gameHub) unregister(c *Client, gameID string) {
 // and all players have disconnected.
 func (h *gameHub) cleanupIfEmpty(gameID string) {
 	sess, ok := h.manager.Get(gameID)
-	if !ok || !sess.Ended {
+	if !ok || !sess.IsEnded() {
 		return
 	}
 	h.mu.RLock()
@@ -140,25 +140,8 @@ func (h *gameHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.register(c, gameID)
 	defer h.unregister(c, gameID)
 
-	// Hook up session callbacks to broadcast via this hub.
-	// Chain OnEnd so any pre-existing handler (e.g. bot stopCh) still fires.
-	prevOnEnd := sess.OnEnd
-	sess.OnUpdate = func(s *game.Session) {
-		h.broadcastToSession(s, "game:update", s.Snapshot())
-	}
-	sess.OnEnd = func(s *game.Session, winTeam int, reason game.EndReason) {
-		if prevOnEnd != nil {
-			prevOnEnd(s, winTeam, reason)
-		}
-		h.broadcastToSession(s, "game:ended", map[string]any{
-			"winningTeam": winTeam,
-			"reason":      reason,
-			"scores":      []int{s.Scores[0], s.Scores[1]},
-		})
-		// Push updated snapshot so clients get the final scores immediately.
-		h.broadcastToSession(s, "game:update", s.Snapshot())
-		// Session is cleaned up by cleanupIfEmpty when the last player disconnects.
-	}
+	// Session callbacks were wired once when the session was created
+	// (see wireSession); connecting only registers the client.
 
 	// Send full state on connect
 	log.Printf("[game] sending game:state to %s for session %s", c.UserID, gameID)
@@ -248,8 +231,10 @@ func (h *gameHub) handleMessage(c *Client, sess *game.Session, env Envelope) {
 	}
 }
 
-// wireSession attaches broadcast callbacks to a new session.
-// It chains any existing OnEnd (e.g. bot cleanup set by OnRematch).
+// wireSession attaches broadcast callbacks to a new session. Call it exactly
+// once per session, after any owner hooks are set and before Start: it chains
+// any existing OnEnd (e.g. bot cleanup) and is not safe to call concurrently
+// with the session running.
 func (h *gameHub) wireSession(s *game.Session) {
 	s.OnUpdate = func(sess *game.Session) {
 		h.broadcastToSession(sess, "game:update", sess.Snapshot())
@@ -264,6 +249,8 @@ func (h *gameHub) wireSession(s *game.Session) {
 			"reason":      reason,
 			"scores":      []int{sess.Scores[0], sess.Scores[1]},
 		})
+		// Push updated snapshot so clients get the final scores immediately.
+		// The session is removed by cleanupIfEmpty when the last player leaves.
 		h.broadcastToSession(sess, "game:update", sess.Snapshot())
 	}
 }

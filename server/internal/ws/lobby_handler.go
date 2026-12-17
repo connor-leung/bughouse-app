@@ -21,6 +21,7 @@ type lobbyHub struct {
 	cancelCountdowns map[string]context.CancelFunc
 	countdownMu      sync.Mutex
 	countdown        time.Duration // delay between all-ready and game start
+	wire             func(*game.Session)
 }
 
 func newLobbyHub(m *lobby.Manager, gm *game.Manager) *lobbyHub {
@@ -30,6 +31,7 @@ func newLobbyHub(m *lobby.Manager, gm *game.Manager) *lobbyHub {
 		gameManager:      gm,
 		cancelCountdowns: make(map[string]context.CancelFunc),
 		countdown:        3 * time.Second,
+		wire:             func(*game.Session) {},
 	}
 }
 
@@ -74,6 +76,10 @@ func (h *lobbyHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// Locking: every read or write of a *lobby.Lobby happens under its lock, and
+// lobby:updated is broadcast while holding it so clients see updates in order.
+// Lock order is lobby → hub.mu → client; h.manager.List() locks lobbies itself,
+// so it is only called with no lobby lock held.
 func (h *lobbyHub) handleMessage(c *Client, env Envelope) {
 	switch env.Type {
 	case "lobby:list":
@@ -90,7 +96,9 @@ func (h *lobbyHub) handleMessage(c *Client, env Envelope) {
 			return
 		}
 		l := h.manager.Create(req.Name, c.UserID, c.DisplayName, req.TimeControl, req.RandomTeams)
+		l.Lock()
 		c.Send("lobby:created", l)
+		l.Unlock()
 		h.broadcast("lobby:list", h.manager.List())
 
 	case "lobby:join":
@@ -107,6 +115,8 @@ func (h *lobbyHub) handleMessage(c *Client, env Envelope) {
 			c.Send("lobby:error", map[string]string{"message": "lobby not found"})
 			return
 		}
+		l.Lock()
+		defer l.Unlock()
 		if err := l.Join(c.UserID, c.DisplayName, req.SlotIndex); err != nil {
 			c.Send("lobby:error", map[string]string{"message": err.Error()})
 			return
@@ -120,19 +130,26 @@ func (h *lobbyHub) handleMessage(c *Client, env Envelope) {
 		if err := json.Unmarshal(env.Data, &req); err != nil {
 			return
 		}
-		if l, ok := h.manager.Get(req.LobbyID); ok {
-			l.Leave(c.UserID)
-			// Cancel any countdown since lobby is no longer full/all-ready
-			h.cancelCountdown(req.LobbyID)
-			if l.Status == lobby.StatusStarting {
-				l.Status = lobby.StatusWaiting
-			}
-			if l.PlayerCount() == 0 {
-				h.manager.Delete(req.LobbyID)
-				h.broadcast("lobby:list", h.manager.List())
-			} else {
-				h.broadcast("lobby:updated", l)
-			}
+		l, ok := h.manager.Get(req.LobbyID)
+		if !ok {
+			return
+		}
+		l.Lock()
+		l.Leave(c.UserID)
+		// Cancel any countdown since lobby is no longer full/all-ready
+		h.cancelCountdown(req.LobbyID)
+		if l.Status == lobby.StatusStarting {
+			l.Status = lobby.StatusWaiting
+		}
+		empty := l.PlayerCount() == 0
+		if empty {
+			h.manager.Delete(req.LobbyID)
+		} else {
+			h.broadcast("lobby:updated", l)
+		}
+		l.Unlock()
+		if empty {
+			h.broadcast("lobby:list", h.manager.List())
 		}
 
 	case "lobby:ready":
@@ -143,7 +160,12 @@ func (h *lobbyHub) handleMessage(c *Client, env Envelope) {
 			return
 		}
 		l, ok := h.manager.Get(req.LobbyID)
-		if !ok || l.Status == lobby.StatusInProgress {
+		if !ok {
+			return
+		}
+		l.Lock()
+		defer l.Unlock()
+		if l.Status == lobby.StatusInProgress {
 			return
 		}
 
@@ -167,31 +189,15 @@ func (h *lobbyHub) handleMessage(c *Client, env Envelope) {
 				l.Status = lobby.StatusWaiting
 			}
 			h.broadcast("lobby:updated", l)
-		} else {
-			l.SetReady(c.UserID)
-			if l.AllReady() {
-				l.Status = lobby.StatusStarting
-				h.broadcast("lobby:updated", l)
-
-				ctx, cancel := context.WithCancel(context.Background())
-				h.countdownMu.Lock()
-				h.cancelCountdowns[req.LobbyID] = cancel
-				h.countdownMu.Unlock()
-
-				go func(lobbyID string, lob *lobby.Lobby) {
-					select {
-					case <-time.After(h.countdown):
-						h.countdownMu.Lock()
-						delete(h.cancelCountdowns, lobbyID)
-						h.countdownMu.Unlock()
-						h.startGame(lob)
-					case <-ctx.Done():
-					}
-				}(req.LobbyID, l)
-			} else {
-				h.broadcast("lobby:updated", l)
-			}
+			return
 		}
+
+		l.SetReady(c.UserID)
+		if l.AllReady() && l.Status == lobby.StatusWaiting {
+			l.Status = lobby.StatusStarting
+			h.startCountdown(l)
+		}
+		h.broadcast("lobby:updated", l)
 
 	case "lobby:start":
 		var req struct {
@@ -201,37 +207,83 @@ func (h *lobbyHub) handleMessage(c *Client, env Envelope) {
 			return
 		}
 		l, ok := h.manager.Get(req.LobbyID)
-		if !ok || l.HostUserID != c.UserID || !l.IsFull() {
+		if !ok {
+			c.Send("lobby:error", map[string]string{"message": "cannot start game"})
+			return
+		}
+		l.Lock()
+		canStart := l.HostUserID == c.UserID && l.IsFull() && l.Status != lobby.StatusInProgress
+		l.Unlock()
+		if !canStart {
 			c.Send("lobby:error", map[string]string{"message": "cannot start game"})
 			return
 		}
 		h.cancelCountdown(req.LobbyID)
-		h.startGame(l)
+		h.startGame(l, func(l *lobby.Lobby) bool { return l.IsFull() })
 	}
 }
 
-func (h *lobbyHub) startGame(l *lobby.Lobby) {
+// startCountdown starts the game after h.countdown unless cancelled.
+// The caller holds l's lock.
+func (h *lobbyHub) startCountdown(l *lobby.Lobby) {
+	ctx, cancel := context.WithCancel(context.Background())
+	h.countdownMu.Lock()
+	if prev, ok := h.cancelCountdowns[l.ID]; ok {
+		prev()
+	}
+	h.cancelCountdowns[l.ID] = cancel
+	h.countdownMu.Unlock()
+
+	go func() {
+		select {
+		case <-time.After(h.countdown):
+			h.countdownMu.Lock()
+			delete(h.cancelCountdowns, l.ID)
+			h.countdownMu.Unlock()
+			// Re-check under the lock: someone may have unreadied or left
+			// between the timer firing and us taking the lock.
+			h.startGame(l, func(l *lobby.Lobby) bool {
+				return l.Status == lobby.StatusStarting && l.AllReady()
+			})
+		case <-ctx.Done():
+		}
+	}()
+}
+
+// startGame turns the lobby into a game session exactly once. ok is checked
+// under the lobby lock; the game starts only if it holds and the lobby is not
+// already in progress, so a double click on Start or Start racing the ready
+// countdown creates a single session.
+func (h *lobbyHub) startGame(l *lobby.Lobby, ok func(*lobby.Lobby) bool) {
+	l.Lock()
+	if l.Status == lobby.StatusInProgress || !ok(l) {
+		l.Unlock()
+		return
+	}
 	if l.RandomTeams {
 		l.ShuffleTeams()
 	}
+	l.Status = lobby.StatusInProgress
 	sess := game.NewSession(l.ID, l.Slots, l.TimeControl)
+	h.wire(sess)
 	h.gameManager.Add(sess)
 	sess.Start()
-	l.Status = lobby.StatusInProgress
 
 	h.mu.RLock()
-	for i, slot := range l.Slots {
+	for _, slot := range l.Slots {
 		if slot == nil {
 			continue
 		}
 		if player, exists := h.clients[slot.UserID]; exists {
 			player.Send("game:starting", map[string]any{
 				"gameId": l.ID,
-				"role":   l.Slots[i].Role,
+				"role":   slot.Role,
 			})
 		}
 	}
 	h.mu.RUnlock()
+	l.Unlock()
+
 	h.broadcast("lobby:list", h.manager.List())
 }
 

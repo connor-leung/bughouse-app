@@ -14,10 +14,16 @@ type Handler struct {
 }
 
 func NewHandler(lm *lobby.Manager, gm *game.Manager) *Handler {
-	return &Handler{
-		Lobby: newLobbyHub(lm, gm),
-		Game:  newGameHub(gm),
-	}
+	gh := newGameHub(gm)
+	lh := newLobbyHub(lm, gm)
+	lh.wire = gh.wireSession
+	return &Handler{Lobby: lh, Game: gh}
+}
+
+// WireSession attaches the game hub's broadcast callbacks to a session created
+// outside the hubs (e.g. a bot test game). Call once, before Start.
+func (h *Handler) WireSession(s *game.Session) {
+	h.Game.wireSession(s)
 }
 
 func (h *Handler) HandleLobby(w http.ResponseWriter, r *http.Request) {
