@@ -1,0 +1,706 @@
+package ws
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/connorleung/bughouse-server/internal/game"
+	"github.com/connorleung/bughouse-server/internal/lobby"
+	"github.com/gorilla/websocket"
+)
+
+func TestMain(m *testing.M) {
+	log.SetOutput(io.Discard) // the hubs log every message
+	os.Exit(m.Run())
+}
+
+// --------------------------------------------------------------------------
+// Harness
+// --------------------------------------------------------------------------
+
+const msgTimeout = 2 * time.Second
+
+type testServer struct {
+	*httptest.Server
+	h  *Handler
+	lm *lobby.Manager
+	gm *game.Manager
+}
+
+// newTestServer serves the real lobby and game hubs behind ticket auth, as
+// main does. An empty secret disables auth.
+func newTestServer(t *testing.T, secret string) *testServer {
+	t.Helper()
+	lm := lobby.NewManager()
+	gm := game.NewManager()
+	h := NewHandler(lm, gm)
+	h.Lobby.countdown = 100 * time.Millisecond
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/lobby", RequireTicket(secret, h.HandleLobby))
+	mux.HandleFunc("/game/", RequireTicket(secret, h.HandleGame))
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return &testServer{Server: srv, h: h, lm: lm, gm: gm}
+}
+
+type wsClient struct {
+	t    *testing.T
+	name string
+	conn *websocket.Conn
+	msgs chan Envelope
+}
+
+func (s *testServer) wsURL(path string, q url.Values) string {
+	return "ws" + strings.TrimPrefix(s.URL, "http") + path + "?" + q.Encode()
+}
+
+// dial connects as userID. The client's display name is its userID upper-cased.
+func (s *testServer) dial(t *testing.T, path, userID string) *wsClient {
+	t.Helper()
+	q := url.Values{"userId": {userID}, "displayName": {strings.ToUpper(userID)}}
+	conn, _, err := websocket.DefaultDialer.Dial(s.wsURL(path, q), nil)
+	if err != nil {
+		t.Fatalf("dial %s as %s: %v", path, userID, err)
+	}
+	c := &wsClient{t: t, name: userID, conn: conn, msgs: make(chan Envelope, 256)}
+	go func() {
+		defer close(c.msgs)
+		for {
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var env Envelope
+			if json.Unmarshal(raw, &env) == nil {
+				c.msgs <- env
+			}
+		}
+	}()
+	t.Cleanup(func() { conn.Close() })
+	return c
+}
+
+func (c *wsClient) send(msgType string, data any) {
+	c.t.Helper()
+	raw, _ := json.Marshal(data)
+	b, _ := json.Marshal(Envelope{Type: msgType, Data: raw})
+	if err := c.conn.WriteMessage(websocket.TextMessage, b); err != nil {
+		c.t.Fatalf("%s send %s: %v", c.name, msgType, err)
+	}
+}
+
+// expect skips messages until one of msgType arrives and decodes it into out
+// (if non-nil).
+func (c *wsClient) expect(msgType string, out any) {
+	c.t.Helper()
+	deadline := time.After(msgTimeout)
+	for {
+		select {
+		case env, ok := <-c.msgs:
+			if !ok {
+				c.t.Fatalf("%s: connection closed waiting for %s", c.name, msgType)
+			}
+			if env.Type != msgType {
+				continue
+			}
+			if out != nil {
+				if err := json.Unmarshal(env.Data, out); err != nil {
+					c.t.Fatalf("%s: decode %s: %v", c.name, msgType, err)
+				}
+			}
+			return
+		case <-deadline:
+			c.t.Fatalf("%s: timed out waiting for %s", c.name, msgType)
+		}
+	}
+}
+
+// expectWhere waits for a msgType message whose payload satisfies match.
+func expectWhere[T any](c *wsClient, msgType string, match func(T) bool) T {
+	c.t.Helper()
+	deadline := time.After(msgTimeout)
+	for {
+		select {
+		case env, ok := <-c.msgs:
+			if !ok {
+				c.t.Fatalf("%s: connection closed waiting for %s", c.name, msgType)
+			}
+			if env.Type != msgType {
+				continue
+			}
+			var v T
+			if err := json.Unmarshal(env.Data, &v); err != nil {
+				c.t.Fatalf("%s: decode %s: %v", c.name, msgType, err)
+			}
+			if match(v) {
+				return v
+			}
+		case <-deadline:
+			var zero T
+			c.t.Fatalf("%s: timed out waiting for matching %s", c.name, msgType)
+			return zero
+		}
+	}
+}
+
+// count drains messages for d and returns how many were of msgType.
+func (c *wsClient) count(msgType string, d time.Duration) int {
+	n := 0
+	deadline := time.After(d)
+	for {
+		select {
+		case env, ok := <-c.msgs:
+			if !ok {
+				return n
+			}
+			if env.Type == msgType {
+				n++
+			}
+		case <-deadline:
+			return n
+		}
+	}
+}
+
+func (c *wsClient) expectNone(msgType string, d time.Duration) {
+	c.t.Helper()
+	if n := c.count(msgType, d); n > 0 {
+		c.t.Fatalf("%s: got %d unexpected %s", c.name, n, msgType)
+	}
+}
+
+// --------------------------------------------------------------------------
+// Lobby hub
+// --------------------------------------------------------------------------
+
+type lobbyMsg struct {
+	ID             string               `json:"id"`
+	Name           string               `json:"name"`
+	HostUserID     string               `json:"hostUserId"`
+	Slots          [4]*lobby.PlayerSlot `json:"slots"`
+	Status         lobby.Status         `json:"status"`
+	ReadyPlayerIDs []string             `json:"readyPlayerIds"`
+}
+
+type startingMsg struct {
+	GameID string          `json:"gameId"`
+	Role   lobby.BoardRole `json:"role"`
+}
+
+// fourInLobby connects a, b, c, d to /lobby; a creates a lobby (random teams
+// off) and the others take slots 1-3 in order.
+func fourInLobby(t *testing.T, s *testServer) ([]*wsClient, lobbyMsg) {
+	t.Helper()
+	var clients []*wsClient
+	for _, id := range []string{"a", "b", "c", "d"} {
+		c := s.dial(t, "/lobby", id)
+		c.expect("lobby:list", nil)
+		clients = append(clients, c)
+	}
+
+	clients[0].send("lobby:create", map[string]any{
+		"name":        "Test lobby",
+		"timeControl": map[string]int{"minutes": 3, "incrementSeconds": 0},
+		"randomTeams": false,
+	})
+	var l lobbyMsg
+	clients[0].expect("lobby:created", &l)
+
+	for i, c := range clients[1:] {
+		c.send("lobby:join", map[string]any{"lobbyId": l.ID, "slotIndex": i + 1})
+		want := c.name
+		l = expectWhere(clients[0], "lobby:updated", func(m lobbyMsg) bool {
+			return m.Slots[i+1] != nil && m.Slots[i+1].UserID == want
+		})
+	}
+	return clients, l
+}
+
+// readyAll readies each client in turn, waiting for the server to record it.
+// (Concurrent readies can be lost to the lobby data race, #8.) It returns once
+// the lobby reports status "starting".
+func readyAll(t *testing.T, clients []*wsClient, lobbyID string) {
+	t.Helper()
+	for i, c := range clients {
+		c.send("lobby:ready", map[string]string{"lobbyId": lobbyID})
+		n := i + 1
+		m := expectWhere(clients[0], "lobby:updated", func(m lobbyMsg) bool { return len(m.ReadyPlayerIDs) == n })
+		if n == len(clients) && m.Status != lobby.StatusStarting {
+			t.Fatalf("all ready but status = %s", m.Status)
+		}
+	}
+}
+
+func TestLobby_ConnectSendsList(t *testing.T) {
+	s := newTestServer(t, "")
+	c := s.dial(t, "/lobby", "a")
+	var list []lobbyMsg
+	c.expect("lobby:list", &list)
+	if len(list) != 0 {
+		t.Errorf("list = %v, want empty", list)
+	}
+}
+
+func TestLobby_CreateBroadcastsList(t *testing.T) {
+	s := newTestServer(t, "")
+	host := s.dial(t, "/lobby", "host")
+	other := s.dial(t, "/lobby", "other")
+	host.expect("lobby:list", nil)
+	other.expect("lobby:list", nil)
+
+	host.send("lobby:create", map[string]any{
+		"name":        "Friday night",
+		"timeControl": map[string]int{"minutes": 5, "incrementSeconds": 2},
+	})
+	var created lobbyMsg
+	host.expect("lobby:created", &created)
+	if created.Name != "Friday night" || created.HostUserID != "host" || created.Status != lobby.StatusWaiting {
+		t.Errorf("created = %+v", created)
+	}
+	if s0 := created.Slots[0]; s0 == nil || s0.UserID != "host" || s0.DisplayName != "HOST" {
+		t.Errorf("slot 0 = %+v, want host", s0)
+	}
+
+	list := expectWhere(other, "lobby:list", func(l []lobbyMsg) bool { return len(l) == 1 })
+	if list[0].ID != created.ID {
+		t.Errorf("listed %s, want %s", list[0].ID, created.ID)
+	}
+}
+
+func TestLobby_CreateRejectsEmptyName(t *testing.T) {
+	s := newTestServer(t, "")
+	c := s.dial(t, "/lobby", "a")
+	c.send("lobby:create", map[string]any{"name": ""})
+	var e struct{ Message string }
+	c.expect("lobby:error", &e)
+	if e.Message == "" {
+		t.Error("lobby:error should carry a message")
+	}
+}
+
+func TestLobby_JoinBroadcastsUpdate(t *testing.T) {
+	s := newTestServer(t, "")
+	_, l := fourInLobby(t, s)
+	for i, want := range []string{"a", "b", "c", "d"} {
+		if l.Slots[i] == nil || l.Slots[i].UserID != want {
+			t.Errorf("slot %d = %+v, want %s", i, l.Slots[i], want)
+		}
+	}
+}
+
+func TestLobby_JoinTakenSlotErrors(t *testing.T) {
+	s := newTestServer(t, "")
+	a := s.dial(t, "/lobby", "a")
+	b := s.dial(t, "/lobby", "b")
+	a.send("lobby:create", map[string]any{"name": "x", "timeControl": map[string]int{"minutes": 3}})
+	var l lobbyMsg
+	a.expect("lobby:created", &l)
+
+	b.send("lobby:join", map[string]any{"lobbyId": l.ID, "slotIndex": 0})
+	b.expect("lobby:error", nil)
+	b.send("lobby:join", map[string]any{"lobbyId": "NOPE", "slotIndex": 1})
+	b.expect("lobby:error", nil)
+}
+
+func TestLobby_AllReadyStartsGame(t *testing.T) {
+	s := newTestServer(t, "")
+	clients, l := fourInLobby(t, s)
+
+	readyAll(t, clients, l.ID)
+
+	wantRoles := []lobby.BoardRole{lobby.Board1White, lobby.Board1Black, lobby.Board2White, lobby.Board2Black}
+	for i, c := range clients {
+		var st startingMsg
+		c.expect("game:starting", &st)
+		if st.GameID != l.ID {
+			t.Errorf("%s: gameId = %s, want %s", c.name, st.GameID, l.ID)
+		}
+		if st.Role != wantRoles[i] {
+			t.Errorf("%s: role = %s, want %s", c.name, st.Role, wantRoles[i])
+		}
+	}
+	sess, ok := s.gm.Get(l.ID)
+	if !ok {
+		t.Fatal("game session was not created")
+	}
+	t.Cleanup(func() { sess.Resign("a") })
+
+	// The lobby leaves the public list once the game is in progress.
+	other := s.dial(t, "/lobby", "late")
+	var list []lobbyMsg
+	other.expect("lobby:list", &list)
+	if len(list) != 0 {
+		t.Errorf("in-progress lobby still listed: %v", list)
+	}
+}
+
+func TestLobby_UnreadyDuringCountdownCancels(t *testing.T) {
+	s := newTestServer(t, "")
+	s.h.Lobby.countdown = 400 * time.Millisecond
+	clients, l := fourInLobby(t, s)
+
+	readyAll(t, clients, l.ID)
+
+	clients[2].send("lobby:ready", map[string]string{"lobbyId": l.ID}) // toggles back to unready
+	expectWhere(clients[0], "lobby:updated", func(m lobbyMsg) bool { return m.Status == lobby.StatusWaiting })
+
+	clients[0].expectNone("game:starting", 700*time.Millisecond)
+	if _, ok := s.gm.Get(l.ID); ok {
+		t.Error("game session was created despite cancelled countdown")
+	}
+}
+
+func TestLobby_HostStart(t *testing.T) {
+	s := newTestServer(t, "")
+	clients, l := fourInLobby(t, s)
+
+	clients[1].send("lobby:start", map[string]string{"lobbyId": l.ID})
+	clients[1].expect("lobby:error", nil) // only the host may start
+
+	clients[0].send("lobby:start", map[string]string{"lobbyId": l.ID})
+	for _, c := range clients {
+		c.expect("game:starting", nil)
+	}
+	if sess, ok := s.gm.Get(l.ID); ok {
+		t.Cleanup(func() { sess.Resign("a") })
+	}
+}
+
+func TestLobby_LeaveLastPlayerDeletesLobby(t *testing.T) {
+	s := newTestServer(t, "")
+	a := s.dial(t, "/lobby", "a")
+	a.send("lobby:create", map[string]any{"name": "x", "timeControl": map[string]int{"minutes": 3}})
+	var l lobbyMsg
+	a.expect("lobby:created", &l)
+
+	a.send("lobby:leave", map[string]string{"lobbyId": l.ID})
+	expectWhere(a, "lobby:list", func(list []lobbyMsg) bool { return len(list) == 0 })
+	if _, ok := s.lm.Get(l.ID); ok {
+		t.Error("empty lobby was not deleted")
+	}
+}
+
+func TestLobby_DoubleStartCreatesOneSession(t *testing.T) {
+	t.Skip("known bug: #10")
+	s := newTestServer(t, "")
+	clients, l := fourInLobby(t, s)
+
+	clients[0].send("lobby:start", map[string]string{"lobbyId": l.ID})
+	clients[0].send("lobby:start", map[string]string{"lobbyId": l.ID})
+	if n := clients[1].count("game:starting", 500*time.Millisecond); n != 1 {
+		t.Errorf("b got game:starting %d times, want 1", n)
+	}
+	if sess, ok := s.gm.Get(l.ID); ok {
+		sess.Resign("a")
+	}
+}
+
+func TestLobby_DisconnectFreesSeat(t *testing.T) {
+	t.Skip("known bug: #15")
+	s := newTestServer(t, "")
+	clients, l := fourInLobby(t, s)
+
+	clients[1].conn.Close()
+	expectWhere(clients[0], "lobby:updated", func(m lobbyMsg) bool {
+		return m.ID == l.ID && m.Slots[1] == nil
+	})
+}
+
+// --------------------------------------------------------------------------
+// Game hub
+// --------------------------------------------------------------------------
+
+type snapshotMsg struct {
+	GameID string `json:"gameId"`
+	Board1 struct {
+		FEN string `json:"fen"`
+	} `json:"board1"`
+	Players []struct {
+		UserID string          `json:"userId"`
+		Role   lobby.BoardRole `json:"role"`
+	} `json:"players"`
+}
+
+type endedMsg struct {
+	WinningTeam int    `json:"winningTeam"`
+	Reason      string `json:"reason"`
+	Scores      []int  `json:"scores"`
+}
+
+// startGame adds a running session with players a (b1 White), b (b1 Black),
+// c (b2 White) and d (b2 Black) and connects all four.
+func startGame(t *testing.T, s *testServer) (*game.Session, []*wsClient) {
+	t.Helper()
+	ids := []string{"a", "b", "c", "d"}
+	roles := []lobby.BoardRole{lobby.Board1White, lobby.Board1Black, lobby.Board2White, lobby.Board2Black}
+	var slots [4]*lobby.PlayerSlot
+	for i := range slots {
+		slots[i] = &lobby.PlayerSlot{UserID: ids[i], DisplayName: strings.ToUpper(ids[i]), Role: roles[i]}
+	}
+	sess := game.NewSession(fmt.Sprintf("G%d", time.Now().UnixNano()), slots, lobby.TimeControl{Minutes: 3})
+	s.gm.Add(sess)
+	sess.Start()
+	t.Cleanup(func() { sess.Resign("a") })
+
+	var clients []*wsClient
+	for _, id := range ids {
+		c := s.dial(t, "/game/"+sess.ID, id)
+		var snap snapshotMsg
+		c.expect("game:state", &snap)
+		if snap.GameID != sess.ID || len(snap.Players) != 4 {
+			t.Fatalf("%s: game:state = %+v", id, snap)
+		}
+		clients = append(clients, c)
+	}
+	return sess, clients
+}
+
+func TestGame_UnknownID(t *testing.T) {
+	s := newTestServer(t, "")
+	c := s.dial(t, "/game/NOPE", "a")
+	var e struct{ Message string }
+	c.expect("error", &e)
+	if e.Message != "game not found" {
+		t.Errorf("message = %q", e.Message)
+	}
+}
+
+func TestGame_LegalMoveBroadcastsToAll(t *testing.T) {
+	s := newTestServer(t, "")
+	_, clients := startGame(t, s)
+
+	clients[0].send("game:move", map[string]string{"board": "1", "from": "e2", "to": "e4"})
+	for _, c := range clients {
+		snap := expectWhere(c, "game:update", func(m snapshotMsg) bool { return true })
+		if !strings.HasPrefix(snap.Board1.FEN, "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b") {
+			t.Errorf("%s: board1 = %s", c.name, snap.Board1.FEN)
+		}
+	}
+}
+
+func TestGame_IllegalMoveErrorsSenderOnly(t *testing.T) {
+	s := newTestServer(t, "")
+	_, clients := startGame(t, s)
+
+	clients[1].send("game:move", map[string]string{"board": "1", "from": "e7", "to": "e5"}) // not b's turn
+	var e struct{ Message string }
+	clients[1].expect("error", &e)
+	if e.Message != "not your turn" {
+		t.Errorf("message = %q", e.Message)
+	}
+
+	clients[0].send("game:move", map[string]string{"board": "1", "from": "e2", "to": "e5"}) // illegal
+	clients[0].expect("error", nil)
+
+	for _, c := range []*wsClient{clients[2], clients[3]} {
+		c.expectNone("error", 200*time.Millisecond)
+	}
+	clients[0].expectNone("game:update", 100*time.Millisecond)
+}
+
+func TestGame_ChatReachesTeamOnly(t *testing.T) {
+	s := newTestServer(t, "")
+	_, clients := startGame(t, s)
+
+	clients[0].send("game:message", map[string]string{"text": "trade queens"})
+	for _, c := range []*wsClient{clients[0], clients[3]} { // a and d are team 1
+		var m struct {
+			SenderID   string `json:"senderId"`
+			SenderName string `json:"senderName"`
+			Text       string `json:"text"`
+		}
+		c.expect("game:message", &m)
+		if m.SenderID != "a" || m.SenderName != "A" || m.Text != "trade queens" {
+			t.Errorf("%s got %+v", c.name, m)
+		}
+	}
+	for _, c := range []*wsClient{clients[1], clients[2]} {
+		c.expectNone("game:message", 200*time.Millisecond)
+	}
+}
+
+func TestGame_ResignEndsGame(t *testing.T) {
+	s := newTestServer(t, "")
+	_, clients := startGame(t, s)
+
+	clients[1].send("game:resign", nil) // b is team 2
+	for _, c := range clients {
+		var e endedMsg
+		c.expect("game:ended", &e)
+		if e.WinningTeam != 1 || e.Reason != "resignation" {
+			t.Errorf("%s: game:ended = %+v", c.name, e)
+		}
+	}
+}
+
+func TestGame_RematchSwapsRoles(t *testing.T) {
+	s := newTestServer(t, "")
+	sess, clients := startGame(t, s)
+
+	clients[0].send("game:resign", nil)
+	for _, c := range clients {
+		c.expect("game:ended", nil)
+	}
+	for _, c := range clients {
+		c.send("game:rematch", nil)
+	}
+
+	want := map[string]lobby.BoardRole{
+		"a": lobby.Board1Black, "b": lobby.Board1White,
+		"c": lobby.Board2Black, "d": lobby.Board2White,
+	}
+	var newID string
+	for _, c := range clients {
+		var st startingMsg
+		c.expect("game:starting", &st)
+		if st.GameID == "" || st.GameID == sess.ID {
+			t.Errorf("%s: rematch gameId = %q", c.name, st.GameID)
+		}
+		if newID != "" && st.GameID != newID {
+			t.Errorf("%s: gameId %s differs from %s", c.name, st.GameID, newID)
+		}
+		newID = st.GameID
+		if st.Role != want[c.name] {
+			t.Errorf("%s: role = %s, want %s", c.name, st.Role, want[c.name])
+		}
+	}
+	next, ok := s.gm.Get(newID)
+	if !ok {
+		t.Fatal("rematch session not in manager")
+	}
+	t.Cleanup(func() { next.Resign("a") })
+}
+
+func TestGame_EndedBroadcastOnce(t *testing.T) {
+	t.Skip("known bug: #9")
+	s := newTestServer(t, "")
+	_, clients := startGame(t, s)
+
+	clients[0].send("game:resign", nil)
+	if n := clients[1].count("game:ended", 500*time.Millisecond); n != 1 {
+		t.Errorf("game:ended received %d times, want 1", n)
+	}
+}
+
+func TestGame_ImpersonationRejected(t *testing.T) {
+	t.Skip("known bug: #7")
+	s := newTestServer(t, "")
+	_, clients := startGame(t, s)
+
+	// Anyone can read a's public userId from the lobby list or a snapshot.
+	attacker := s.dial(t, "/game/"+clients[0].name, "a")
+	attacker.send("game:resign", nil)
+	clients[1].expectNone("game:ended", 300*time.Millisecond)
+
+	// The real player must keep receiving updates.
+	clients[0].send("game:move", map[string]string{"board": "1", "from": "e2", "to": "e4"})
+	clients[0].expect("game:update", nil)
+}
+
+// --------------------------------------------------------------------------
+// Ticket auth
+// --------------------------------------------------------------------------
+
+func sign(secret string, ts int64) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(strconv.FormatInt(ts, 10)))
+	return strconv.FormatInt(ts, 10) + "." + hex.EncodeToString(mac.Sum(nil))
+}
+
+func TestTicketAuth(t *testing.T) {
+	const secret = "s3cret"
+	s := newTestServer(t, secret)
+	now := time.Now().Unix()
+
+	cases := []struct {
+		name   string
+		ticket string
+		want   int
+	}{
+		{"missing", "", http.StatusUnauthorized},
+		{"malformed", "garbage", http.StatusUnauthorized},
+		{"bad signature", strconv.FormatInt(now, 10) + ".deadbeef", http.StatusUnauthorized},
+		{"wrong secret", sign("other", now), http.StatusUnauthorized},
+		{"expired", sign(secret, now-120), http.StatusUnauthorized},
+		{"valid", sign(secret, now), http.StatusSwitchingProtocols},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			q := url.Values{"userId": {"a"}}
+			if tc.ticket != "" {
+				q.Set("ticket", tc.ticket)
+			}
+			conn, resp, err := websocket.DefaultDialer.Dial(s.wsURL("/lobby", q), nil)
+			if conn != nil {
+				conn.Close()
+			}
+			if resp == nil {
+				t.Fatalf("no response: %v", err)
+			}
+			if resp.StatusCode != tc.want {
+				t.Errorf("status = %d, want %d", resp.StatusCode, tc.want)
+			}
+		})
+	}
+}
+
+func TestValidTicketNoSecretAllowsAll(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/lobby", nil)
+	if !ValidTicket("", r, time.Now()) {
+		t.Error("empty secret should allow every request")
+	}
+}
+
+// A broadcast that races with a client disconnecting used to panic with
+// "send on closed channel" and take the server down.
+func TestGame_BroadcastAfterDisconnectDoesNotPanic(t *testing.T) {
+	s := newTestServer(t, "")
+	sess, clients := startGame(t, s)
+	for _, c := range clients {
+		c.conn.Close()
+	}
+	for i := 0; i < 50; i++ {
+		sess.OnUpdate(sess)
+	}
+	sess.Resign("a")
+}
+
+func TestClient_SendAfterCloseIsNoop(t *testing.T) {
+	s := newTestServer(t, "")
+	var got *Client
+	done := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := Upgrade(w, r)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		got = c
+		close(done)
+	}))
+	defer srv.Close()
+	_ = s
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	<-done
+	got.Close()
+	got.Send("x", nil) // must not panic
+	got.Close()        // idempotent
+}

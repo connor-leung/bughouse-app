@@ -34,6 +34,8 @@ type Client struct {
 	conn        *websocket.Conn
 	send        chan []byte
 	once        sync.Once
+	mu          sync.Mutex // guards closed and sends on the send channel
+	closed      bool
 }
 
 func Upgrade(w http.ResponseWriter, r *http.Request) (*Client, error) {
@@ -48,7 +50,9 @@ func Upgrade(w http.ResponseWriter, r *http.Request) (*Client, error) {
 	}, nil
 }
 
-// Send queues a message for the client. Non-blocking; drops if buffer full.
+// Send queues a message for the client. Non-blocking; drops if buffer full
+// or the client is closed. Safe to call after Close: hubs may still broadcast
+// to a client between its connection closing and it being unregistered.
 func (c *Client) Send(msgType string, data any) {
 	raw, err := json.Marshal(data)
 	if err != nil {
@@ -57,6 +61,11 @@ func (c *Client) Send(msgType string, data any) {
 	}
 	env := Envelope{Type: msgType, Data: raw}
 	b, _ := json.Marshal(env)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
 	select {
 	case c.send <- b:
 	default:
@@ -117,7 +126,24 @@ func (c *Client) ReadPump(onMsg func(Envelope)) {
 // Close drains the send channel and closes the connection once.
 func (c *Client) Close() {
 	c.once.Do(func() {
+		c.mu.Lock()
+		c.closed = true
 		close(c.send)
+		c.mu.Unlock()
 		c.conn.Close()
 	})
+}
+
+// SendAndClose writes one message directly and closes the connection. Use it
+// to reject a connection before WritePump has started.
+func (c *Client) SendAndClose(msgType string, data any) {
+	raw, err := json.Marshal(data)
+	if err == nil {
+		b, _ := json.Marshal(Envelope{Type: msgType, Data: raw})
+		c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+		c.conn.WriteMessage(websocket.TextMessage, b)
+		c.conn.WriteMessage(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+	}
+	c.Close()
 }
