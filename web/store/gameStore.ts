@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { BoardRole, ChatMessage, GameResult, GameState } from '@/lib/types';
+import { BoardRole, ChatMessage, ClockSync, GameResult, GameState } from '@/lib/types';
 
 interface GameStore {
   gameState: GameState | null;
@@ -10,6 +10,10 @@ interface GameStore {
   isConnected: boolean;
   rematchVotes: string[];
   pendingRematch: { gameId: string; role: BoardRole } | null;
+  /** Latest server clock reading, from a full state update or a clock sync. */
+  clockSync: ClockSync | null;
+  /** Bumped each time the server (or local validation) rejects an action. */
+  rejectSeq: number;
 
   setGameState: (s: GameState) => void;
   setGameResult: (r: GameResult) => void;
@@ -19,6 +23,8 @@ interface GameStore {
   setConnected: (v: boolean) => void;
   setRematchVotes: (votes: string[]) => void;
   setPendingRematch: (g: { gameId: string; role: BoardRole } | null) => void;
+  setClocks: (clocksMs: [number, number, number, number]) => void;
+  reject: (message: string) => void;
   resetGame: () => void;
 }
 
@@ -31,8 +37,11 @@ export const useGameStore = create<GameStore>((set) => ({
   isConnected: false,
   rematchVotes: [],
   pendingRematch: null,
+  clockSync: null,
+  rejectSeq: 0,
 
-  setGameState: (gameState) => set({ gameState }),
+  setGameState: (gameState) =>
+    set({ gameState, clockSync: { clocksMs: gameState.clocksMs, receivedAt: Date.now() } }),
   setGameResult: (gameResult) => set({ gameResult }),
   setMyRole: (myRole) => set({ myRole }),
   appendChat: (m) => set((s) => ({ chatMessages: [...s.chatMessages, m] })),
@@ -40,6 +49,8 @@ export const useGameStore = create<GameStore>((set) => ({
   setConnected: (isConnected) => set({ isConnected }),
   setRematchVotes: (rematchVotes) => set({ rematchVotes }),
   setPendingRematch: (pendingRematch) => set({ pendingRematch }),
+  setClocks: (clocksMs) => set({ clockSync: { clocksMs, receivedAt: Date.now() } }),
+  reject: (error) => set((s) => ({ error, rejectSeq: s.rejectSeq + 1 })),
   resetGame: () =>
     set({
       gameState: null,
@@ -50,5 +61,6 @@ export const useGameStore = create<GameStore>((set) => ({
       isConnected: false,
       rematchVotes: [],
       pendingRematch: null,
+      clockSync: null,
     }),
 }));

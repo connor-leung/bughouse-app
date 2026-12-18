@@ -116,13 +116,24 @@ export function useGameSocket(gameId: string, userId: string) {
             gs.getState().setPendingRematch(data);
             break;
           }
+          case 'game:clocks': {
+            const data = msg.data as { clocksMs: [number, number, number, number] };
+            if (Array.isArray(data?.clocksMs) && data.clocksMs.length === 4) {
+              gs.getState().setClocks(data.clocksMs);
+            }
+            break;
+          }
           case 'game:message': {
             gs.getState().appendChat(msg.data as ChatMessage);
             break;
           }
           case 'error': {
             const data = msg.data as { message: string };
-            gs.getState().setError(data.message ?? String(msg.data));
+            const message = data.message ?? String(msg.data);
+            // 'game not found' is terminal; anything else means the server
+            // refused something we sent, so undo any optimistic board state.
+            if (message === 'game not found') gs.getState().setError(message);
+            else gs.getState().reject(message);
             break;
           }
         }

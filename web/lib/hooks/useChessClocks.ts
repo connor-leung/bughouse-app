@@ -1,60 +1,51 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
-import { Chess } from 'chess.js';
-import { BoardRole, GameState, clockIndex } from '@/lib/types';
+import { useEffect, useMemo, useState } from 'react';
+import { ClockSync, clockIndex } from '@/lib/types';
+import { getActiveRoleForBoard } from '@/lib/optimistic';
 
-function getActiveBoardRoles(state: GameState): BoardRole[] {
-  const active: BoardRole[] = [];
-  try {
-    const turn1 = new Chess(state.board1.fen).turn(); // 'w' or 'b'
-    active.push(turn1 === 'w' ? 'board1White' : 'board1Black');
-  } catch {
-    // ignore bad FEN
-  }
-  try {
-    const turn2 = new Chess(state.board2.fen).turn();
-    active.push(turn2 === 'w' ? 'board2White' : 'board2Black');
-  } catch {
-    // ignore bad FEN
-  }
-  return active;
-}
+const TICK_MS = 100;
 
+/**
+ * Displays the four clocks between server updates.
+ *
+ * Each value is the last server reading minus the real time elapsed since it
+ * arrived, for the clocks that are running. Using elapsed wall time rather than
+ * counting ticks keeps clocks correct when the browser throttles timers (for
+ * example in a background tab). The server sends a reading on every move and
+ * about once a second, so clients stay in step with it.
+ */
 export function useChessClocks(
-  gameState: GameState | null,
+  sync: ClockSync | null,
+  fens: readonly [string, string] | null,
   gameOver: boolean
 ): [number, number, number, number] {
-  const [clocks, setClocks] = useState<[number, number, number, number]>([
-    0, 0, 0, 0,
-  ]);
-  const clocksRef = useRef<[number, number, number, number]>([0, 0, 0, 0]);
+  const fen1 = fens?.[0];
+  const fen2 = fens?.[1];
 
-  // Sync from server state
+  // Parse the FENs only when they change, not on every tick.
+  const running = useMemo(() => {
+    const idx: number[] = [];
+    if (fen1) idx.push(clockIndex(getActiveRoleForBoard(fen1, 1)));
+    if (fen2) idx.push(clockIndex(getActiveRoleForBoard(fen2, 2)));
+    return idx;
+  }, [fen1, fen2]);
+
+  const [now, setNow] = useState(() => Date.now());
+
   useEffect(() => {
-    if (gameState) {
-      clocksRef.current = [...gameState.clocksMs] as [number, number, number, number];
-      setClocks([...gameState.clocksMs] as [number, number, number, number]);
-    }
-  }, [gameState?.clocksMs]);
+    if (gameOver || !sync) return;
+    // A fresh reading has receivedAt later than `now`, which clamps elapsed to
+    // 0 until the next tick, so there is no need to reset `now` here.
+    const id = setInterval(() => setNow(Date.now()), TICK_MS);
+    return () => clearInterval(id);
+  }, [sync, gameOver]);
 
-  // Local 100ms tick
-  useEffect(() => {
-    if (gameOver || !gameState) return;
+  if (!sync) return [0, 0, 0, 0];
+  if (gameOver) return [...sync.clocksMs];
 
-    const interval = setInterval(() => {
-      const activeRoles = getActiveBoardRoles(gameState);
-      const next = [...clocksRef.current] as [number, number, number, number];
-      for (const role of activeRoles) {
-        const idx = clockIndex(role);
-        next[idx] = Math.max(0, next[idx] - 100);
-      }
-      clocksRef.current = next;
-      setClocks([...next] as [number, number, number, number]);
-    }, 100);
-
-    return () => clearInterval(interval);
-  }, [gameState, gameOver]);
-
-  return clocks;
+  const elapsed = Math.max(0, now - sync.receivedAt);
+  const out = [...sync.clocksMs] as [number, number, number, number];
+  for (const i of running) out[i] = Math.max(0, out[i] - elapsed);
+  return out;
 }

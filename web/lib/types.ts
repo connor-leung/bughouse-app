@@ -67,6 +67,12 @@ export interface GameState {
   playerScores: Record<string, number>; // userID → cumulative wins
 }
 
+/** Server clock values and the local time (Date.now()) they were received. */
+export interface ClockSync {
+  clocksMs: [number, number, number, number];
+  receivedAt: number;
+}
+
 export interface GameResult {
   winningTeam: 1 | 2;
   reason: EndReason;

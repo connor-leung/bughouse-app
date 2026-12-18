@@ -16,7 +16,7 @@ import PieceBankBar from './PieceBankBar';
 import TeamChat from './TeamChat';
 import GameResultBanner from './GameResultBanner';
 import Scoreboard from './Scoreboard';
-import { getActiveRoleForBoard, applyOptimisticMove, applyOptimisticDrop } from '@/lib/optimistic';
+import { getActiveRoleForBoard, applyOptimisticMove, applyOptimisticDrop, dropError } from '@/lib/optimistic';
 
 interface Props {
   gameId: string;
@@ -35,16 +35,27 @@ export default function GameLayout({ gameId }: Props) {
   const error = useGameStore((s) => s.error);
   const rematchVotes = useGameStore((s) => s.rematchVotes);
   const pendingRematch = useGameStore((s) => s.pendingRematch);
+  const clockSync = useGameStore((s) => s.clockSync);
+  const rejectSeq = useGameStore((s) => s.rejectSeq);
+  const reject = useGameStore((s) => s.reject);
+  const setError = useGameStore((s) => s.setError);
 
   const [showChat, setShowChat] = useState(false);
   const [selectedDropPiece, setSelectedDropPiece] = useState<string | null>(null);
   const [unread, setUnread] = useState(0);
-  const [optimisticSnapshot, setOptimisticSnapshot] = useState<BoardSnapshot | null>(null);
+  // A move or drop shown before the server confirms it. It applies only while
+  // the server position it was built on is still current and nothing has been
+  // rejected since: a new position on our board or a rejection discards it.
+  const [optimistic, setOptimistic] = useState<{ snap: BoardSnapshot; baseFen: string; seq: number } | null>(null);
   const [pendingPremove, setPendingPremove] = useState<PremoveAction | null>(null);
   const prevIsMyTurnRef = useRef(false);
 
   const { mainBoardWidth, partnerBoardWidth, isMobile } = useBoardWidth();
-  const clocks = useChessClocks(gameState, !!gameResult);
+  const clocks = useChessClocks(
+    clockSync,
+    gameState ? [gameState.board1.fen, gameState.board2.fen] : null,
+    !!gameResult
+  );
 
   // Navigate to rematch game when all players vote
   useEffect(() => {
@@ -62,8 +73,26 @@ export default function GameLayout({ gameId }: Props) {
     }
   }, [error, gameState]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Clear optimistic snapshot when server state arrives
-  useEffect(() => { setOptimisticSnapshot(null); }, [gameState]);
+  // Updates that only touch the partner board keep it, so an in-flight move
+  // doesn't flicker back.
+  const myServerFen = gameState && myRole
+    ? (roleBoard(myRole) === 1 ? gameState.board1.fen : gameState.board2.fen)
+    : null;
+  const optimisticSnapshot =
+    optimistic && optimistic.baseFen === myServerFen && optimistic.seq === rejectSeq ? optimistic.snap : null;
+  function showOptimistic(base: BoardSnapshot, snap: BoardSnapshot | null) {
+    setOptimistic(snap ? { snap, baseFen: base.fen, seq: rejectSeq } : null);
+  }
+
+  // Hide a rejection message after a few seconds.
+  useEffect(() => {
+    if (rejectSeq === 0) return;
+    const shown = useGameStore.getState().error;
+    const t = setTimeout(() => {
+      if (useGameStore.getState().error === shown) setError(null);
+    }, 4000);
+    return () => clearTimeout(t);
+  }, [rejectSeq]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Fire queued premove when it becomes our turn
   useEffect(() => {
@@ -92,13 +121,11 @@ export default function GameLayout({ gameId }: Props) {
       // Piece not available yet — keep premove pending until partner sends it
       if (bankCount === 0) return;
       setPendingPremove(null);
-      try {
-        const chess = new Chess(mySnapshot.fen);
-        if (!chess.get(action.to as Square)) {
-          sendDrop(myBoard_ === 1 ? '1' : '2', action.pieceRole, action.to);
-          setOptimisticSnapshot(applyOptimisticDrop(mySnapshot, action.pieceRole, action.to, myColor_));
-        }
-      } catch { /* silent cancel */ }
+      // Silently cancel a queued drop that is no longer legal.
+      if (!dropError(mySnapshot.fen, action.pieceRole, action.to, myColor_)) {
+        sendDrop(myBoard_ === 1 ? '1' : '2', action.pieceRole, action.to);
+        showOptimistic(mySnapshot, applyOptimisticDrop(mySnapshot, action.pieceRole, action.to, myColor_));
+      }
     } else if (action.kind === 'move') {
       setPendingPremove(null);
       try {
@@ -107,7 +134,7 @@ export default function GameLayout({ gameId }: Props) {
         if (legal.some((m) => m.to === action.to)) {
           if (myBoard_ === 1) sendMove(action.from, action.to, action.promotion);
           else sendMove2(action.from, action.to, action.promotion);
-          setOptimisticSnapshot(applyOptimisticMove(mySnapshot, action.from, action.to, action.promotion));
+          showOptimistic(mySnapshot, applyOptimisticMove(mySnapshot, action.from, action.to, action.promotion));
         }
       } catch { /* silent cancel */ }
     }
@@ -172,13 +199,19 @@ export default function GameLayout({ gameId }: Props) {
     if (myBoard === 1) sendMove(from, to, promotion);
     else sendMove2(from, to, promotion);
     setSelectedDropPiece(null);
-    setOptimisticSnapshot(applyOptimisticMove(myBoardSnapshot, from, to, promotion));
+    showOptimistic(myBoardSnapshot, applyOptimisticMove(myBoardSnapshot, from, to, promotion));
   }
 
   function handleDrop(pieceRole: string, to: string) {
+    const problem = dropError(myBoardSnapshot.fen, pieceRole, to, myColor);
+    if (problem) {
+      setSelectedDropPiece(null);
+      reject(problem);
+      return;
+    }
     sendDrop(myBoard === 1 ? '1' : '2', pieceRole, to);
     setSelectedDropPiece(null);
-    setOptimisticSnapshot(applyOptimisticDrop(myBoardSnapshot, pieceRole, to, myColor));
+    showOptimistic(myBoardSnapshot, applyOptimisticDrop(myBoardSnapshot, pieceRole, to, myColor));
   }
 
   function handleResign() {
