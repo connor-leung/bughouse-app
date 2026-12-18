@@ -246,6 +246,9 @@ func (h *gameHub) wireSession(s *game.Session) {
 	s.OnUpdate = func(sess *game.Session) {
 		h.broadcastToSession(sess, "game:update", sess.Snapshot())
 	}
+	s.OnClock = func(sess *game.Session) {
+		h.broadcastToSession(sess, "game:clocks", map[string]any{"clocksMs": sess.ClocksMs()})
+	}
 	prevOnEnd := s.OnEnd
 	s.OnEnd = func(sess *game.Session, winTeam int, reason game.EndReason) {
 		if prevOnEnd != nil {

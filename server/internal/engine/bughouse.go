@@ -27,6 +27,10 @@ type BughouseGame struct {
 	// When a promoted piece is captured the partner receives a pawn, not the
 	// promoted role.
 	PromotedSquares [2]map[Square]bool
+	// LastMove is the most recent move applied on each board. HasLastMove is
+	// false until a board's first move.
+	LastMove    [2]Move
+	HasLastMove [2]bool
 }
 
 // NewBughouseGame initialises a fresh game from the starting position.
@@ -66,6 +70,9 @@ func (g *BughouseGame) ApplyMove(bIdx BoardIndex, m Move) error {
 
 	// Track promoted squares
 	g.updatePromotedSquares(bIdx, m)
+
+	g.LastMove[bIdx] = m
+	g.HasLastMove[bIdx] = true
 
 	// Route capture to partner's bank
 	if hasCaptured {
