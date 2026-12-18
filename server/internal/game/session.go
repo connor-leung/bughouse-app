@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/connorleung/bughouse-server/internal/engine"
 	"github.com/connorleung/bughouse-server/internal/lobby"
@@ -36,7 +37,8 @@ type Session struct {
 	rematchVotes map[string]bool
 	rematchMu    sync.Mutex
 
-	connected atomic.Bool // set once any client opens a WebSocket to this session
+	connected atomic.Bool   // set once any client opens a WebSocket to this session
+	done      chan struct{} // closed when the game ends
 
 	// Callbacks must be set before Start and not changed afterwards: they are
 	// read without a lock from move, bot and clock goroutines.
@@ -44,7 +46,13 @@ type Session struct {
 	OnEnd     func(s *Session, winTeam int, reason EndReason)
 	OnRematch func(newSession *Session)
 	OnStart   func(s *Session) // called by Start, after the clocks start
+	// OnClock is called every ClockSyncInterval while the game runs, so
+	// clients can correct their locally interpolated clocks between moves.
+	OnClock func(s *Session)
 }
+
+// ClockSyncInterval is how often OnClock fires during a game.
+var ClockSyncInterval = time.Second
 
 // IsEnded reports whether the game is over.
 func (s *Session) IsEnded() bool { return s.ended.Load() }
@@ -67,6 +75,7 @@ func NewSession(id string, slots [4]*lobby.PlayerSlot, tc lobby.TimeControl) *Se
 		tc:           tc,
 		rematchVotes: make(map[string]bool),
 		PlayerScores: make(map[string]int),
+		done:         make(chan struct{}),
 	}
 
 	for i, slot := range slots {
@@ -138,8 +147,24 @@ func (s *Session) WasConnected() bool { return s.connected.Load() }
 // Start begins the game and clocks.
 func (s *Session) Start() {
 	s.clocks.Start()
+	if s.OnClock != nil {
+		go s.runClockSync()
+	}
 	if s.OnStart != nil {
 		s.OnStart(s)
+	}
+}
+
+func (s *Session) runClockSync() {
+	t := time.NewTicker(ClockSyncInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.done:
+			return
+		case <-t.C:
+			s.OnClock(s)
+		}
 	}
 }
 
@@ -236,6 +261,7 @@ func (s *Session) end(winTeam int, reason EndReason) {
 		}
 		s.mu.Unlock()
 		s.clocks.Stop()
+		close(s.done)
 		if s.OnEnd != nil {
 			s.OnEnd(s, winTeam, reason)
 		}
@@ -282,17 +308,12 @@ func (s *Session) Snapshot() map[string]any {
 	b2 := s.game.Boards[1]
 
 	return map[string]any{
-		"gameId":  s.ID,
-		"board1":  boardSnap(b1),
-		"board2":  boardSnap(b2),
-		"bank":    bankSnap(s.game.Banks),
-		"players": playerSnap(s.Players),
-		"clocksMs": []int64{
-			s.clocks.Remaining(0),
-			s.clocks.Remaining(1),
-			s.clocks.Remaining(2),
-			s.clocks.Remaining(3),
-		},
+		"gameId":       s.ID,
+		"board1":       boardSnap(b1, s.game, 0),
+		"board2":       boardSnap(b2, s.game, 1),
+		"bank":         bankSnap(s.game.Banks),
+		"players":      playerSnap(s.Players),
+		"clocksMs":     s.ClocksMs(),
 		"scores":       []int{s.Scores[0], s.Scores[1]},
 		"playerScores": copyScores(s.PlayerScores), // encoded after the lock is released
 	}
@@ -306,11 +327,26 @@ func copyScores(m map[string]int) map[string]int {
 	return out
 }
 
-func boardSnap(b *engine.Board) map[string]any {
-	return map[string]any{
+// ClocksMs returns the four clocks' remaining time, accurate to the moment of
+// the call rather than to the clock manager's last 100 ms tick.
+func (s *Session) ClocksMs() []int64 {
+	r := s.clocks.AllRemaining()
+	return r[:]
+}
+
+func boardSnap(b *engine.Board, g *engine.BughouseGame, bIdx engine.BoardIndex) map[string]any {
+	snap := map[string]any{
 		"fen":     b.ToFEN(),
 		"isCheck": b.InCheck(),
 	}
+	if g.HasLastMove[bIdx] {
+		m := g.LastMove[bIdx]
+		if m.Type != engine.Drop && m.From != engine.NoSquare {
+			snap["lastFrom"] = m.From.String()
+		}
+		snap["lastTo"] = m.To.String()
+	}
+	return snap
 }
 
 func bankSnap(banks [2][2]engine.PieceBank) map[string]any {

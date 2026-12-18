@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyOptimisticDrop, applyOptimisticMove, getActiveRoleForBoard } from './optimistic';
+import { applyOptimisticDrop, applyOptimisticMove, dropError, getActiveRoleForBoard } from './optimistic';
 
 const START = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 const snap = (fen: string) => ({ fen, isCheck: false });
@@ -55,5 +55,38 @@ describe('applyOptimisticDrop', () => {
 
   it('rejects an unknown role', () => {
     expect(applyOptimisticDrop(snap(START), 'dragon', 'e4', 'white')).toBeNull();
+  });
+});
+
+describe('dropError', () => {
+  // White king e1 with a black rook on e8 giving check along the e-file.
+  const CHECKED = '4r2k/8/8/8/8/8/8/4K3 w - - 0 1';
+
+  it('allows a drop onto an empty square', () => {
+    expect(dropError(START, 'knight', 'e4', 'white')).toBeNull();
+  });
+
+  it('rejects a drop onto an occupied square (#42)', () => {
+    expect(dropError(START, 'knight', 'e2', 'white')).toMatch(/empty square/);
+    expect(applyOptimisticDrop(snap(START), 'knight', 'e2', 'white')).toBeNull();
+  });
+
+  it('rejects a pawn on the first or last rank', () => {
+    const fen = '7k/8/8/8/8/8/8/K7 w - - 0 1';
+    expect(dropError(fen, 'pawn', 'd8', 'white')).toMatch(/first or last rank/);
+    expect(dropError(fen, 'pawn', 'd1', 'white')).toMatch(/first or last rank/);
+    expect(dropError(fen, 'knight', 'd8', 'white')).toBeNull();
+  });
+
+  it('rejects a drop that leaves the king in check', () => {
+    expect(dropError(CHECKED, 'knight', 'a4', 'white')).toMatch(/check/);
+  });
+
+  it('allows a drop that blocks check', () => {
+    expect(dropError(CHECKED, 'knight', 'e4', 'white')).toBeNull();
+  });
+
+  it("rejects a drop when it isn't that side's turn", () => {
+    expect(dropError(START, 'knight', 'e4', 'black')).toMatch(/not your turn/);
   });
 });

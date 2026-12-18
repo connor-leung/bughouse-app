@@ -15,6 +15,7 @@ type ClockManager struct {
 	activeBoard [2]int   // which player index is active on each board
 	lastTick    [2]time.Time
 	ticker      *time.Ticker
+	running     bool // between Start and Stop
 	stopCh      chan struct{}
 	onTimeout   func(playerIdx int)
 }
@@ -42,6 +43,7 @@ func (cm *ClockManager) Start() {
 	now := time.Now()
 	cm.lastTick[0] = now
 	cm.lastTick[1] = now
+	cm.running = true
 	cm.ticker = time.NewTicker(100 * time.Millisecond)
 	go cm.run()
 }
@@ -50,6 +52,7 @@ func (cm *ClockManager) Start() {
 func (cm *ClockManager) Stop() {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
+	cm.running = false
 	close(cm.stopCh)
 	if cm.ticker != nil {
 		cm.ticker.Stop()
@@ -63,11 +66,25 @@ func (cm *ClockManager) Remaining(idx int) int64 {
 	return cm.remaining[idx]
 }
 
-// AllRemaining returns all four clock values.
+// AllRemaining returns all four clock values as of now. The internal ticker
+// only updates every 100 ms, so time spent since the last tick is subtracted
+// from each board's running clock.
 func (cm *ClockManager) AllRemaining() [4]int64 {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
-	return cm.remaining
+	out := cm.remaining
+	if !cm.running {
+		return out
+	}
+	now := time.Now()
+	for boardIdx := 0; boardIdx < 2; boardIdx++ {
+		active := cm.activeBoard[boardIdx]
+		out[active] -= now.Sub(cm.lastTick[boardIdx]).Milliseconds()
+		if out[active] < 0 {
+			out[active] = 0
+		}
+	}
+	return out
 }
 
 // RecordMove is called after a player makes a move. It adds the increment to
