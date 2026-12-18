@@ -63,7 +63,7 @@ Every message uses the envelope `{ "type": string, "data": any }`.
 | Chess UI | react-chessboard, chess.js (client-side move hints only) |
 | Server | Go 1.23, gorilla/websocket |
 | Hosting | Vercel (web), Fly.io in Toronto (server, Docker) |
-| CI | GitHub Actions: gofmt, vet, build and tests for Go; typecheck, build and lint for the web app |
+| CI/CD | GitHub Actions: gofmt, vet, build and tests for Go; typecheck, tests, build and lint for the web app; Playwright E2E; deploys the server to Fly.io on pushes to main that change it (Vercel deploys the web app) |
 
 ## Repository layout
 
