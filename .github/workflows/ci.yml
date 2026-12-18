@@ -102,3 +102,29 @@ jobs:
             web/playwright-report/
             web/test-results/
           retention-days: 14
+
+  deploy-server:
+    name: Deploy server (Fly)
+    needs: [changes, server, e2e]
+    # Only pushes to main that touch the server, and only once its tests and
+    # the E2E suite have passed. always() is needed because e2e depends on the
+    # web job, which is skipped for server-only changes.
+    if: >-
+      always() &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      needs.changes.outputs.server == 'true' &&
+      needs.server.result == 'success' && needs.e2e.result == 'success'
+    runs-on: ubuntu-latest
+    # Never run two deploys at once; a newer push waits for the current one.
+    concurrency:
+      group: deploy-server
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # v1.6
+      - run: flyctl deploy --remote-only
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
